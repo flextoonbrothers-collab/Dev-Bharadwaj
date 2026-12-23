@@ -1,2 +1,2 @@
-# Dev-Bharadwaj
+# Athena Ai
 Study Model
