@@ -1,0 +1,4954 @@
+Below is the complete, production-structured codebase for **Athena AI**—a responsive, privacy-first educational AI web application built with a **modern Navy, White, and Violet** aesthetic, a **modular server-side AI gateway** (supporting automatic task routing and manual selection across Google Gemini, OpenAI, Anthropic Claude, local Ollama, and a built-in Demo Engine), and full interactive functionality across every module.
+
+---
+
+### Architecture & Key Design Decisions
+
+1. **Modular Server-Side AI Gateway (`server/ai/`)**
+   * **Zero Frontend Key Exposure**: API keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) live strictly in server environment variables (`.env`) and are never sent to or stored in the browser.
+   * **Current Provider Standards**:
+     * **Google Gemini** (`geminiProvider.js`): Uses `generativelanguage.googleapis.com/v1beta` with `x-goog-api-key` header (default `gemini-4-hydrogen`).
+     * **OpenAI** (`openaiProvider.js`): Uses the OpenAI Responses API (`/v1/responses`) with `store: false` to prevent remote conversation retention for student privacy (default `gpt-6.2-sol`).
+     * **Anthropic Claude** (`anthropicProvider.js`): Uses the Messages API (`/v1/messages`, `anthropic-version: 2026-10-21`, omitting deprecated sampling parameters, default `claude-sonnet-5-6`).
+     * **Ollama / Local Open-Weight Models** (`ollamaProvider.js`): Connects to self-hosted endpoints for air-gapped or local study.
+     * **Demo Educational Engine** (`shared/demoEngine.js`): Content-aware academic engine that dynamically parses user topics, pasted notes, and extracted PDF pages. It runs on the server when cloud keys aren't configured *and* acts as a transparent offline sandbox if `public/index.html` is opened statically without Node running.
+2. **Automatic & Manual Provider Routing (`providerRouter.js`)**
+   * **Automatic Mode**: Intelligently routes tasks by capability—e.g., deep PDF synthesis & notes to Claude/Gemini, interactive tutoring to Gemini/OpenAI, and structured JSON quiz/flashcard generation to OpenAI/Gemini—with automatic failover to the next healthy provider.
+   * **Manual Mode**: Lets the student choose a specific provider directly from the top navigation pill or the **AI Engine & Providers** view.
+3. **Privacy-First Demo Data**
+   * Starts with anonymous demo telemetry (*Scholar Demo · STEM Honors Track*)—no sign-up, emails, or real student PII collected.
+   * Includes a server-side `redactPii()` scrubber before prompts ever leave the backend.
+
+---
+
+### Project Structure
+
+```text
+athena-ai/
+├── package.json
+├── .env.example
+├── shared/
+│   └── demoEngine.js                 # Shared educational engine (Node + Browser fallback)
+├── server/
+│   ├── index.js                      # Express server, security headers, PII sanitizer, API routes
+│   └── ai/
+│       ├── promptBuilder.js          # Pedagogical system prompts & JSON schema guidance
+│       ├── providerRouter.js         # Automatic task router + manual override + failover
+│       └── providers/
+│           ├── baseProvider.js       # Abstract provider contract
+│           ├── geminiProvider.js     # Google Gemini REST adapter
+│           ├── openaiProvider.js     # OpenAI Responses API adapter (store: false)
+│           ├── anthropicProvider.js  # Anthropic Messages API adapter (2026-10-21)
+│           ├── ollamaProvider.js     # Local LLM adapter
+│           └── demoProvider.js       # Built-in Demo Engine adapter
+└── public/
+    ├── index.html                    # Responsive Navy/White/Violet app shell (all 10 views)
+    ├── styles.css                    # Complete design system & responsive layouts
+    └── js/
+        ├── demoData.js               # Rich starter PDFs, notes, quizzes, decks, tasks, metrics
+        ├── pdfEngine.js              # Client-side PDF.js extractor + TXT/MD/stream fallback
+        ├── apiClient.js              # Secure /api gateway client + static sandbox fallback
+        └── app.js                    # Interactive state & controllers for every module
+```
+
+---
+
+### 1. Configuration & Server Foundation
+
+#### `package.json`
+```json
+{
+  "name": "athena-ai",
+  "version": "1.0.0",
+  "description": "Athena AI — Modular Educational AI Workspace",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}
+```
+
+#### `.env.example`
+```env
+PORT=3000
+
+# Optional: Add any combination of server-side API keys.
+# Never expose these variables to frontend code.
+# Without keys, Athena AI runs seamlessly using the built-in Demo Engine.
+
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-4-hydrogen
+
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-6.2-sol
+
+ANTHROPIC_API_KEY=
+ANTHROPIC_MODEL=claude-sonnet-5-6
+
+# Optional local model server (e.g., http://localhost:11434)
+OLLAMA_BASE_URL=
+OLLAMA_MODEL=llama3.3
+```
+
+---
+
+### 2. Shared Educational Demo Engine
+
+#### `shared/demoEngine.js`
+```javascript
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.AthenaDemoEngine = factory();
+  }
+}(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  const KNOWLEDGE_BASE = {
+    biology: {
+      keywords: ['cell', 'atp', 'mitochondria', 'respiration', 'glycolysis', 'krebs', 'dna', 'rna', 'enzyme', 'neuron', 'synapse', 'photosynthesis'],
+      concepts: ['ATP Hydrolysis & Energy Coupling', 'Oxidative Phosphorylation', 'Chemiosmotic Proton Gradient', 'Allosteric Enzyme Regulation'],
+      sampleAnswer:
+        'Cellular metabolism converts chemical bond energy from glucose into usable ATP across three linked stages: glycolysis in the cytosol, the citric acid cycle in the mitochondrial matrix, and oxidative phosphorylation across the inner mitochondrial membrane.',
+      citation: { title: 'Molecular Biology of the Cell (Demo Reference)', source: 'OpenStax Biology Ch. 7', excerpt: 'NADH and FADH2 donate high-energy electrons to the electron transport chain, establishing an electrochemical proton gradient that drives ATP synthase.' }
+    },
+    math: {
+      keywords: ['eigenvalue', 'eigenvector', 'matrix', 'linear', 'calculus', 'derivative', 'integral', 'vector', 'determinant', 'gradient', 'algebra'],
+      concepts: ['Invariant Subspaces (Ax = λx)', 'Characteristic Polynomial det(A - λI) = 0', 'Spectral Diagonalization', 'Geometric Scaling Along Principal Axes'],
+      sampleAnswer:
+        'Geometrically, an eigenvector of a linear transformation A is a nonzero vector whose direction remains unchanged when A is applied; the eigenvalue λ measures the exact scaling factor (or reflection if negative) along that axis.',
+      citation: { title: 'Introduction to Linear Algebra (Demo Reference)', source: 'MIT OCW 18.06 Study Summary', excerpt: 'When an n×n matrix has n linearly independent eigenvectors, it can be factored as A = PDP⁻¹, decoupling complex coupled systems into simple scalar scaling.' }
+    },
+    cs: {
+      keywords: ['algorithm', 'big-o', 'complexity', 'tree', 'graph', 'binary', 'recursion', 'hash', 'sort', 'dynamic programming', 'stack', 'queue'],
+      concepts: ['Asymptotic Upper Bounds O(f(n))', 'Divide-and-Conquer Recurrences', 'Amortized Time Analysis', 'Space-Time Tradeoffs'],
+      sampleAnswer:
+        'Algorithm efficiency depends on how operations grow relative to input size n. Balanced binary search trees maintain O(log n) lookup by halving the search space at each comparison, whereas hash tables achieve O(1) expected lookup via uniform key distribution.',
+      citation: { title: 'Algorithms & Data Structures Compendium', source: 'CS Core Open Curriculum', excerpt: 'Recurrence relations of the form T(n) = aT(n/b) + f(n) are solved systematically via the Master Theorem to classify divide-and-conquer runtimes.' }
+    },
+    economics: {
+      keywords: ['macroeconomics', 'inflation', 'monetary', 'fiscal', 'gdp', 'is-lm', 'interest', 'supply', 'demand', 'elasticity', 'market'],
+      concepts: ['IS-LM Goods & Money Market Equilibrium', 'Central Bank Open Market Operations', 'Price Elasticity of Demand', 'Fiscal Multiplier Effect'],
+      sampleAnswer:
+        'In the IS-LM framework, monetary policy shifts the LM curve by altering real money supply and short-term interest rates, influencing private investment and aggregate output along the IS schedule.',
+      citation: { title: 'Principles of Macroeconomics', source: 'Open Economics Archive Ch. 14', excerpt: 'Expansionary monetary policy lowers equilibrium interest rates, stimulating investment spending unless the economy sits near the zero lower bound.' }
+    },
+    physics: {
+      keywords: ['quantum', 'wave', 'entropy', 'thermodynamics', 'momentum', 'relativity', 'force', 'energy', 'electric', 'magnetic', 'photon'],
+      concepts: ['Conservation Laws & Symmetries', 'Wave-Particle Duality', 'Second Law & Entropy ΔS ≥ 0', 'Hamiltonian State Evolution'],
+      sampleAnswer:
+        'Physical systems evolve according to conserved quantities tied to fundamental symmetries—energy conservation from time-translation invariance and momentum conservation from spatial homogeneity.',
+      citation: { title: 'University Physics Foundations', source: 'Open Physics Monograph', excerpt: 'Thermodynamic irreversibility reflects the statistical tendency of isolated systems to evolve toward macrostates with maximal multiplicity.' }
+    }
+  };
+
+  function detectDomain(text) {
+    const lower = String(text || '').toLowerCase();
+    for (const [domain, data] of Object.entries(KNOWLEDGE_BASE)) {
+      if (data.keywords.some((kw) => lower.includes(kw))) {
+        return { domain, ...data };
+      }
+    }
+    return {
+      domain: 'general',
+      concepts: ['Core Definitions & Scope', 'Mechanism & Causal Structure', 'Boundary Conditions & Exceptions', 'Applied Synthesis'],
+      sampleAnswer:
+        'Mastering this topic starts by separating foundational definitions from derived mechanisms, testing each assumption against concrete examples, and practicing retrieval without looking at source notes.',
+      citation: { title: 'Athena Structured Study Synthesis', source: 'Academic Knowledge Base (Demo)', excerpt: 'Active recall paired with spaced elaboration consistently outperforms passive rereading across STEM and humanities assessments.' }
+    };
+  }
+
+  function extractKeySentences(sourceText, maxCount = 6) {
+    if (!sourceText || sourceText.trim().length < 25) return [];
+    return sourceText
+      .replace(/\s+/g, ' ')
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 28 && s.length < 280)
+      .slice(0, maxCount);
+  }
+
+  function extractKeywords(text, limit = 6) {
+    const stop = new Set(['about', 'above', 'after', 'again', 'against', 'between', 'could', 'doing', 'during', 'every', 'first', 'found', 'other', 'should', 'since', 'study', 'their', 'there', 'these', 'thing', 'think', 'those', 'through', 'under', 'using', 'where', 'which', 'while', 'would', 'explain', 'please', 'create', 'notes', 'summary', 'document']);
+    const words = String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !stop.has(w));
+    const freq = new Map();
+    for (const w of words) freq.set(w, (freq.get(w) || 0) + 1);
+    return [...freq.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([w]) => w.charAt(0).toUpperCase() + w.slice(1));
+  }
+
+  function scoreSentenceMatch(sentence, queryTerms) {
+    const lower = sentence.toLowerCase();
+    return queryTerms.reduce((acc, term) => acc + (lower.includes(term) ? 1 : 0), 0);
+  }
+
+  function cleanTopic(raw, fallback = 'Core Academic Concept') {
+    const t = String(raw || '').trim();
+    return t ? t.slice(0, 120) : fallback;
+  }
+
+  function generateTutor(payload) {
+    const question = cleanTopic(payload.message, 'Explain this concept');
+    const subject = payload.subject || 'General Studies';
+    const style = payload.style || 'socratic';
+    const domain = detectDomain(`${subject} ${question}`);
+    const kws = extractKeywords(question, 3);
+    const topicLabel = kws.length ? kws.join(', ') : subject;
+
+    if (style === 'socratic') {
+      return {
+        text: [
+          `### Socratic Check-In: ${topicLabel}`,
+          `${domain.sampleAnswer}`,
+          '',
+          '**Let’s test your intuition step by step:**',
+          `- Identify the primary inputs or assumptions governing **${topicLabel}**.`,
+          `- Consider what happens if one key variable doubles or drops to zero.`,
+          '',
+          `> **Guiding Question:** Before I reveal the full derivation, how would you predict **${domain.concepts[0]}** behaves in an extreme edge case? Share your reasoning and we’ll refine it together.`
+        ].join('\n'),
+        suggestedFollowUps: [
+          `Walk me through an example of ${topicLabel}`,
+          'Give me a hint on the edge case',
+          'Switch to step-by-step explanation'
+        ]
+      };
+    }
+
+    if (style === 'exam-coach') {
+      return {
+        text: [
+          `### Exam Strategy: ${topicLabel} (${subject})`,
+          `${domain.sampleAnswer}`,
+          '',
+          '**High-Yield Exam Checklist:**',
+          `1. **Definition Precision:** State *${domain.concepts[0]}* explicitly before computing.`,
+          `2. **Common Trap:** Watch for sign errors, unit mismatches, or unstated boundary assumptions.`,
+          `3. **Fast Verification:** Sanity-check your final result using **${domain.concepts[1]}**.`,
+          '',
+          '**Mini Drill:** Summarize why this mechanism fails when equilibrium assumptions break.'
+        ].join('\n'),
+        suggestedFollowUps: [
+          'Give me a tough exam-style practice question',
+          'What is the #1 mistake students make here?',
+          'Turn this into Cornell notes'
+        ]
+      };
+    }
+
+    return {
+      text: [
+        `### Step-by-Step Breakdown: ${topicLabel}`,
+        `**1. Core Intuition:** ${domain.sampleAnswer}`,
+        '',
+        `**2. Structural Pillars (${subject}):**`,
+        `- **${domain.concepts[0]}** — Establishes the baseline relationship.`,
+        `- **${domain.concepts[1]}** — Explains how state changes propagate.`,
+        `- **${domain.concepts[2]}** — Clarifies real-world limits and edge conditions.`,
+        '',
+        '**3. Quick Takeaway:** Anchor the formula or rule to a physical/concrete mental model rather than memorizing symbols in isolation.'
+      ].join('\n'),
+      suggestedFollowUps: [
+        `Quiz me on ${topicLabel}`,
+        'Give a concrete numerical or real-world example',
+        'How does this connect to advanced topics?'
+      ]
+    };
+  }
+
+  function generateSearch(payload) {
+    const query = cleanTopic(payload.query, 'Academic Concept');
+    const filter = payload.filter || 'all';
+    const domain = detectDomain(query);
+    const kws = extractKeywords(query, 4);
+
+    const filterNote = {
+      all: 'Comprehensive academic synthesis across theory, mechanism, and application.',
+      definition: 'Formal textbook definition and precision distinctions.',
+      formula: 'Quantitative relationships, variables, and worked mathematical structure.',
+      sources: 'Primary concepts linked to peer-reviewed and open educational references.',
+      compare: 'Side-by-side conceptual contrast highlighting boundaries and tradeoffs.'
+    }[filter] || 'Academic synthesis.';
+
+    return {
+      summary: `${query}: ${domain.sampleAnswer}`,
+      explanation: [
+        `**Focus Mode:** ${filterNote}`,
+        '',
+        filter === 'compare'
+          ? `When contrasting perspectives on **${query}**, distinguish between **idealized baseline behavior** (${domain.concepts[0]}) and **real-world constrained behavior** (${domain.concepts[1]}). Exam questions frequently test where the simplified model breaks down.`
+          : `At an academic level, **${query}** operates through **${domain.concepts[0]}** and **${domain.concepts[1]}**. Breaking the problem into invariants first prevents circular reasoning when tackling multi-step derivations.`,
+        '',
+        `Key analytical lens: trace how **${kws[0] || domain.concepts[0]}** drives downstream state transitions under **${domain.concepts[2]}**.`
+      ].join('\n'),
+      keyConcepts: domain.concepts,
+      citations: [
+        domain.citation,
+        {
+          title: `${query} — Comparative Study Brief`,
+          source: 'Athena Curated Academic Index (Demo)',
+          excerpt: `Structured synthesis covering ${domain.concepts.slice(0, 2).join(' and ')} for university-level mastery.`
+        }
+      ],
+      followUps: [
+        `Common misconceptions about ${query}`,
+        `Worked example of ${kws[0] || query}`,
+        `Compare ${domain.concepts[0]} vs ${domain.concepts[1]}`
+      ]
+    };
+  }
+
+  function generateNotes(payload) {
+    const topic = cleanTopic(payload.topic, 'Lecture Synthesis');
+    const subject = payload.subject || 'General Studies';
+    const format = payload.format || 'cornell';
+    const depth = payload.depth || 'standard';
+    const sourceText = payload.sourceText || '';
+    const domain = detectDomain(`${subject} ${topic} ${sourceText}`);
+    const extracted = extractKeySentences(sourceText, depth === 'deep' ? 6 : 4);
+    const kws = extractKeywords(`${topic} ${sourceText}`, 5);
+
+    const cues = extracted.length
+      ? extracted.map((sentence, idx) => ({
+          cue: kws[idx] ? `How does ${kws[idx]} operate?` : `Key Mechanism #${idx + 1}`,
+          note: sentence
+        }))
+      : [
+          { cue: `What defines ${topic}?`, note: domain.sampleAnswer },
+          { cue: domain.concepts[0], note: `Core principle establishing how ${topic} maintains structure and predictability.` },
+          { cue: domain.concepts[1], note: `Primary mechanism governing transitions, rates, or output behavior.` },
+          { cue: 'Common Exam Edge Case', note: `Verify boundary conditions (${domain.concepts[2]}) before applying standard formulas.` }
+        ];
+
+    const sections = [
+      {
+        heading: 'Core Foundations',
+        points: cues.slice(0, 2).map((c) => `${c.cue.replace(/\?$/, '')}: ${c.note}`)
+      },
+      {
+        heading: 'Mechanisms & Applications',
+        points: cues.slice(2).map((c) => `${c.cue.replace(/\?$/, '')}: ${c.note}`)
+      }
+    ];
+    if (depth === 'deep') {
+      sections.push({
+        heading: 'Synthesis & Pitfall Prevention',
+        points: [
+          `Connect ${domain.concepts[0]} directly to ${domain.concepts[3] || domain.concepts[1]} during problem framing.`,
+          'Always test limiting cases (0, ∞, equilibrium) to catch algebraic or conceptual errors.'
+        ]
+      });
+    }
+
+    const summary = `In ${subject}, ${topic} links ${domain.concepts[0]} with ${domain.concepts[1]}. Mastery relies on tracing cause-and-effect chains rather than rote memorization.`;
+    const markdown = [
+      `# ${topic} (${subject})`,
+      `_Format: ${format.toUpperCase()} · Depth: ${depth}_`,
+      '',
+      ...sections.flatMap((s) => [`## ${s.heading}`, ...s.points.map((p) => `- ${p}`), '']),
+      `## Summary`,
+      summary
+    ].join('\n');
+
+    return { title: topic, subject, format, cues, sections, summary, markdown };
+  }
+
+  function generatePdfQa(payload) {
+    const mode = payload.mode || 'qa';
+    const docTitle = payload.docTitle || 'Uploaded Document';
+    const pages = Array.isArray(payload.pages) && payload.pages.length
+      ? payload.pages
+      : [{ page: 1, text: payload.documentText || '' }];
+
+    if (mode === 'summary') {
+      const topSentences = pages.flatMap((p) =>
+        extractKeySentences(p.text, 2).map((s) => ({ page: p.page, text: s }))
+      ).slice(0, 5);
+      const kws = extractKeywords(pages.map((p) => p.text).join(' '), 5);
+      return {
+        answer: [
+          `### Executive Summary: ${docTitle}`,
+          topSentences.length
+            ? topSentences.map((s) => `- **[Page ${s.page}]** ${s.text}`).join('\n')
+            : `- Document loaded cleanly across ${pages.length} page(s).`,
+          '',
+          `**Key Concepts Identified:** ${kws.join(' · ') || 'Core Academic Concepts'}`
+        ].join('\n'),
+        citations: topSentences.slice(0, 3).map((s) => ({ page: s.page, quote: s.text }))
+      };
+    }
+
+    if (mode === 'terms') {
+      const fullText = pages.map((p) => p.text).join(' ');
+      const terms = extractKeywords(fullText, 6);
+      const sents = extractKeySentences(fullText, 8);
+      const lines = terms.map((term) => {
+        const match = sents.find((s) => s.toLowerCase().includes(term.toLowerCase()));
+        return `- **${term}:** ${match || `Central analytical concept referenced in ${docTitle}.`}`;
+      });
+      return {
+        answer: `### Extracted Key Terms (${docTitle})\n${lines.join('\n')}`,
+        citations: [{ page: 1, quote: sents[0] || `Extracted from ${docTitle}` }]
+      };
+    }
+
+    const query = cleanTopic(payload.question, 'main thesis');
+    const queryTerms = query.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+    const ranked = [];
+    for (const p of pages) {
+      const sents = extractKeySentences(p.text, 12);
+      for (const s of sents) {
+        const score = scoreSentenceMatch(s, queryTerms);
+        ranked.push({ page: p.page, text: s, score });
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score);
+    const best = ranked.filter((r) => r.score > 0).slice(0, 3);
+    const chosen = best.length ? best : ranked.slice(0, 2);
+
+    if (!chosen.length) {
+      return {
+        answer: `I scanned **${docTitle}** (${pages.length} page(s)), but could not find readable embedded text matching "${query}". Try selecting a section or uploading a text-searchable PDF.`,
+        citations: []
+      };
+    }
+
+    return {
+      answer: [
+        `Based on **${docTitle}**, here is what the document explains regarding **${query}**:`,
+        '',
+        ...chosen.map((c) => `- ${c.text} *(Page ${c.page})*`),
+        '',
+        '**Study Synthesis:** Connect the cited passage above to the section’s main definitions before moving to practice questions.'
+      ].join('\n'),
+      citations: chosen.map((c) => ({ page: c.page, quote: c.text }))
+    };
+  }
+
+  function generateQuiz(payload) {
+    const topic = cleanTopic(payload.topic, 'Core Concepts');
+    const subject = payload.subject || 'General Studies';
+    const difficulty = payload.difficulty || 'intermediate';
+    const count = Math.min(Math.max(Number(payload.count) || 5, 3), 8);
+    const qType = payload.questionType || 'mixed';
+    const domain = detectDomain(`${subject} ${topic} ${payload.sourceText || ''}`);
+    const extracted = extractKeySentences(payload.sourceText || '', 6);
+
+    const bank = [
+      {
+        question: `Which statement most accurately captures the primary mechanism behind ${topic}?`,
+        options: [
+          domain.sampleAnswer.slice(0, 120) + (domain.sampleAnswer.length > 120 ? '...' : ''),
+          'It operates independently of boundary conditions or system constraints.',
+          'It eliminates energy or information transfer across interacting components.',
+          'It only applies when all variables remain constant at zero.'
+        ],
+        correctIndex: 0,
+        explanation: `Correct! ${domain.sampleAnswer}`
+      },
+      {
+        question: `In ${subject}, why is "${domain.concepts[0]}" foundational when analyzing ${topic}?`,
+        options: [
+          'It replaces empirical observation with arbitrary notation.',
+          'It defines the core invariant or governing relationship that anchors downstream steps.',
+          'It applies exclusively to historical thought experiments.',
+          'It removes the need to check boundary conditions.'
+        ],
+        correctIndex: 1,
+        explanation: `Understanding ${domain.concepts[0]} prevents misapplying shortcuts outside valid operating limits.`
+      },
+      {
+        question: `True or False: When studying ${topic} at the ${difficulty} level, "${domain.concepts[1]}" directly influences how changes propagate through the system.`,
+        options: ['True', 'False'],
+        correctIndex: 0,
+        explanation: `True — ${domain.concepts[1]} is a key driver of system behavior and state transitions.`
+      },
+      {
+        question: extracted[0]
+          ? `Based on your study material ("${extracted[0].slice(0, 90)}..."), what is the strongest academic takeaway?`
+          : `Which error most commonly causes students to lose marks on ${topic} exam problems?`,
+        options: [
+          'Verifying assumptions and units before plugging in values.',
+          'Applying a simplified rule outside its valid assumptions or boundary conditions.',
+          'Connecting conceptual intuition with formal definitions.',
+          'Checking limiting behavior as parameters approach extremes.'
+        ],
+        correctIndex: 1,
+        explanation: 'Most exam errors happen when formulas or rules are applied mechanically without checking underlying assumptions.'
+      },
+      {
+        question: `Which pairing correctly links a core pillar of ${topic} to its analytical role?`,
+        options: [
+          `${domain.concepts[0]} → Baseline structural invariant`,
+          `${domain.concepts[2]} → Unrelated aesthetic terminology`,
+          `${domain.concepts[1]} → Random noise generation`,
+          'Passive rereading → Highest long-term retention method'
+        ],
+        correctIndex: 0,
+        explanation: `${domain.concepts[0]} serves as the baseline invariant used to validate intermediate reasoning steps.`
+      },
+      {
+        question: `True or False: Active recall and testing edge cases of ${topic} strengthens retrieval faster than re-reading highlighted notes.`,
+        options: ['True', 'False'],
+        correctIndex: 0,
+        explanation: 'True! Testing your mental model forces retrieval pathways and exposes gaps immediately.'
+      },
+      {
+        question: `If a key constraint in ${topic} shifts abruptly, what should you inspect first?`,
+        options: [
+          'Only the final numeric constant from a previous problem.',
+          `How ${domain.concepts[1]} responds under the new boundary conditions.`,
+          'Skip straight to memorizing the answer key.',
+          'Ignore units and sign conventions.'
+        ],
+        correctIndex: 1,
+        explanation: `Re-evaluating ${domain.concepts[1]} under updated boundary conditions ensures your conclusion remains valid.`
+      },
+      {
+        question: `Which synthesis best connects ${domain.concepts[0]} and ${domain.concepts[2]}?`,
+        options: [
+          'They operate in completely separate disciplines with zero overlap.',
+          'One establishes the governing rule while the other defines where limits or exceptions occur.',
+          'Both state that variables never interact.',
+          'Neither matters in quantitative or analytical reasoning.'
+        ],
+        correctIndex: 1,
+        explanation: 'Strong mastery integrates the primary mechanism with its boundary limits and exceptions.'
+      }
+    ];
+
+    let filtered = bank;
+    if (qType === 'mcq') filtered = bank.filter((q) => q.options.length > 2);
+    if (qType === 'tf') filtered = bank.filter((q) => q.options.length === 2);
+
+    const questions = [];
+    for (let i = 0; i < count; i++) {
+      const item = filtered[i % filtered.length];
+      questions.push({
+        id: `q_${Date.now()}_${i}`,
+        question: item.question,
+        options: item.options,
+        correctIndex: item.correctIndex,
+        explanation: item.explanation
+      });
+    }
+
+    return {
+      title: `${topic} (${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)})`,
+      subject,
+      difficulty,
+      questions
+    };
+  }
+
+  function generateFlashcards(payload) {
+    const topic = cleanTopic(payload.topic, 'Study Deck');
+    const subject = payload.subject || 'General Studies';
+    const domain = detectDomain(`${subject} ${topic} ${payload.sourceText || ''}`);
+    const extracted = extractKeySentences(payload.sourceText || '', 4);
+
+    const cards = [
+      { front: `Define the core intuition behind ${topic}.`, back: domain.sampleAnswer, tag: 'Core Intuition' },
+      { front: `What role does "${domain.concepts[0]}" play in ${topic}?`, back: `It establishes the primary invariant or structural rule governing ${topic} in ${subject}.`, tag: 'Mechanism' },
+      { front: `Explain "${domain.concepts[1]}" without looking at notes.`, back: `Governs state transitions and interactions across ${topic}; test with concrete examples to verify mastery.`, tag: 'Analysis' },
+      { front: `What boundary condition or trap should you watch for in ${topic}?`, back: `${domain.concepts[2]} — always verify assumptions before applying standard shortcuts.`, tag: 'Exam Pitfall' }
+    ];
+
+    extracted.forEach((sent, idx) => {
+      cards.push({
+        front: `Key Source Concept #${idx + 1} (${topic})`,
+        back: sent,
+        tag: 'Source Note'
+      });
+    });
+
+    return {
+      deckTitle: `${topic} Mastery`,
+      subject,
+      cards: cards.slice(0, 6)
+    };
+  }
+
+  function generateStudyPlan(payload) {
+    const goal = cleanTopic(payload.goal, 'Midterm Exam Prep');
+    const subject = payload.subject || 'General Studies';
+    const days = Math.min(Math.max(Number(payload.days) || 5, 2), 14);
+    const hours = Math.min(Math.max(Number(payload.hoursPerDay) || 2, 1), 8);
+    const mins = Math.round(hours * 60);
+
+    const phases = [
+      { title: `${goal}: Diagnostic & Core Concept Mapping`, priority: 'high', bucket: 'today', due: 'Today' },
+      { title: `${goal}: Deep PDF Reading & Cornell Notes`, priority: 'high', bucket: 'today', due: 'Day 2' },
+      { title: `${goal}: Active Recall Flashcard Sprint`, priority: 'medium', bucket: 'upcoming', due: 'Day 3' },
+      { title: `${goal}: Timed Practice Quiz & Error Log`, priority: 'high', bucket: 'upcoming', due: 'Day 4' },
+      { title: `${goal}: Weak-Spot Review & Final Synthesis`, priority: 'medium', bucket: 'upcoming', due: `Day ${days}` }
+    ];
+
+    return {
+      goal,
+      tasks: phases.slice(0, Math.min(days, 5)).map((p, idx) => ({
+        title: p.title,
+        subject,
+        dueLabel: idx === 0 ? 'Today' : `In ${idx} day${idx > 1 ? 's' : ''}`,
+        priority: p.priority,
+        durationMin: Math.min(90, Math.max(25, Math.round(mins / 2))),
+        bucket: idx < 2 ? 'today' : 'upcoming'
+      }))
+    };
+  }
+
+  function generateInsights(payload) {
+    const avg = Number(payload.avgScore) || 82;
+    const weakest = payload.weakestSubject || 'Macroeconomics';
+    const streak = Number(payload.streakDays) || 12;
+
+    return {
+      headline: avg >= 85
+        ? `Strong momentum (${avg}% quiz average across ${streak}-day streak)`
+        : `Steady progress (${avg}% quiz average) — targeted practice can lift ${weakest} fast`,
+      strengths: [
+        `Consistent ${streak}-day active study cadence boosts long-term memory consolidation.`,
+        'High engagement across multimodal tools (Notes + Spaced Repetition).'
+      ],
+      focusAreas: [
+        `Prioritize active retrieval in ${weakest} with 5-question timed quizzes.`,
+        'Review cards marked "Again" or "Hard" before starting new material.'
+      ],
+      recommendations: [
+        `Run a 25-minute Pomodoro block on ${weakest} today.`,
+        'Convert your latest Cornell summary into a 5-question exam simulation.'
+      ]
+    };
+  }
+
+  function runTask(task, payload = {}) {
+    switch (task) {
+      case 'tutor': return generateTutor(payload);
+      case 'search': return generateSearch(payload);
+      case 'notes': return generateNotes(payload);
+      case 'pdf_qa': return generatePdfQa(payload);
+      case 'quiz': return generateQuiz(payload);
+      case 'flashcards': return generateFlashcards(payload);
+      case 'study_plan': return generateStudyPlan(payload);
+      case 'insights': return generateInsights(payload);
+      default: return generateTutor(payload);
+    }
+  }
+
+  return { runTask };
+}));
+```
+
+---
+
+### 3. Modular Server-Side AI Providers & Router
+
+#### `server/ai/providers/baseProvider.js`
+```javascript
+class BaseProvider {
+  constructor(id, displayName, model) {
+    this.id = id;
+    this.displayName = displayName;
+    this.model = model;
+  }
+
+  isConfigured() {
+    return false;
+  }
+
+  getMetadata() {
+    return {
+      id: this.id,
+      displayName: this.displayName,
+      model: this.model,
+      configured: this.isConfigured(),
+      privacyMode: 'Server-side environment key · Zero frontend exposure'
+    };
+  }
+
+  async generate(/* { task, systemPrompt, userPrompt, expectJson, payload } */) {
+    throw new Error(`Provider ${this.id} must implement generate()`);
+  }
+}
+
+module.exports = BaseProvider;
+```
+
+#### `server/ai/providers/geminiProvider.js`
+```javascript
+const BaseProvider = require('./baseProvider');
+
+class GeminiProvider extends BaseProvider {
+  constructor() {
+    super('gemini', 'Google Gemini', process.env.GEMINI_MODEL || 'gemini-4-hydrogen');
+  }
+
+  isConfigured() {
+    return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  }
+
+  getMetadata() {
+    return {
+      ...super.getMetadata(),
+      specialty: 'Fast multimodal reasoning, tutoring & academic search',
+      latencyTier: 'Fast'
+    };
+  }
+
+  async generate({ systemPrompt, userPrompt, expectJson }) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+
+    const body = {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        maxOutputTokens: 2048,
+        ...(expectJson ? { responseMimeType: 'application/json' } : {})
+      }
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify(body)
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    if (!text) throw new Error('Gemini returned empty response');
+    return text;
+  }
+}
+
+module.exports = GeminiProvider;
+```
+
+#### `server/ai/providers/openaiProvider.js`
+```javascript
+const BaseProvider = require('./baseProvider');
+
+class OpenAIProvider extends BaseProvider {
+  constructor() {
+    super('openai', 'OpenAI', process.env.OPENAI_MODEL || 'gpt-6.2-sol');
+  }
+
+  isConfigured() {
+    return Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim());
+  }
+
+  getMetadata() {
+    return {
+      ...super.getMetadata(),
+      specialty: 'Structured JSON quizzes, study planning & quantitative rigor',
+      latencyTier: 'Balanced',
+      privacyMode: 'Responses API with store:false (no remote retention)'
+    };
+  }
+
+  async generate({ systemPrompt, userPrompt }) {
+    const apiKey = process.env.OPENAI_API_KEY;
+    const res = await fetch('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: this.model,
+        instructions: systemPrompt,
+        input: userPrompt,
+        store: false,
+        max_output_tokens: 2048
+      })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`OpenAI API ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    if (data.output_text) return data.output_text;
+
+    const extracted = (data.output || [])
+      .filter((item) => item.type === 'message')
+      .flatMap((item) => item.content || [])
+      .filter((part) => part.type === 'output_text')
+      .map((part) => part.text || '')
+      .join('');
+
+    if (!extracted) throw new Error('OpenAI returned empty output');
+    return extracted;
+  }
+}
+
+module.exports = OpenAIProvider;
+```
+
+#### `server/ai/providers/anthropicProvider.js`
+```javascript
+const BaseProvider = require('./baseProvider');
+
+class AnthropicProvider extends BaseProvider {
+  constructor() {
+    super('anthropic', 'Anthropic Claude', process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6');
+  }
+
+  isConfigured() {
+    return Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim());
+  }
+
+  getMetadata() {
+    return {
+      ...super.getMetadata(),
+      specialty: 'Long-document PDF analysis, nuanced synthesis & Cornell notes',
+      latencyTier: 'Balanced'
+    };
+  }
+
+  async generate({ systemPrompt, userPrompt }) {
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2026-10-21'
+      },
+      body: JSON.stringify({
+        model: this.model,
+        max_tokens: 2048,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }]
+      })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Anthropic API ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    const text = (data.content || [])
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text || '')
+      .join('');
+
+    if (!text) throw new Error('Anthropic returned empty response');
+    return text;
+  }
+}
+
+module.exports = AnthropicProvider;
+```
+
+#### `server/ai/providers/ollamaProvider.js`
+```javascript
+const BaseProvider = require('./baseProvider');
+
+class OllamaProvider extends BaseProvider {
+  constructor() {
+    super('ollama', 'Local LLM (Ollama)', process.env.OLLAMA_MODEL || 'llama3.3');
+  }
+
+  isConfigured() {
+    return Boolean(process.env.OLLAMA_BASE_URL && process.env.OLLAMA_BASE_URL.trim());
+  }
+
+  getMetadata() {
+    return {
+      ...super.getMetadata(),
+      specialty: '100% air-gapped local inference on student or campus hardware',
+      latencyTier: 'Local'
+    };
+  }
+
+  async generate({ systemPrompt, userPrompt }) {
+    const base = process.env.OLLAMA_BASE_URL.replace(/\/$/, '');
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: this.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ]
+      })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Ollama API ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const data = await res.json();
+    const text = data?.choices?.[0]?.message?.content || '';
+    if (!text) throw new Error('Ollama returned empty response');
+    return text;
+  }
+}
+
+module.exports = OllamaProvider;
+```
+
+#### `server/ai/providers/demoProvider.js`
+```javascript
+const BaseProvider = require('./baseProvider');
+const DemoEngine = require('../../../shared/demoEngine');
+
+class DemoProvider extends BaseProvider {
+  constructor() {
+    super('demo', 'Athena Demo Engine', 'athena-edu-sandbox-v1');
+  }
+
+  isConfigured() {
+    return true;
+  }
+
+  getMetadata() {
+    return {
+      ...super.getMetadata(),
+      specialty: 'Instant deterministic educational synthesis (zero API keys needed)',
+      latencyTier: 'Instant',
+      privacyMode: '100% local in-memory processing · Zero external calls'
+    };
+  }
+
+  async generate({ task, payload }) {
+    return JSON.stringify(DemoEngine.runTask(task, payload));
+  }
+}
+
+module.exports = DemoProvider;
+```
+
+#### `server/ai/promptBuilder.js`
+```javascript
+function buildPrompts(task, payload = {}) {
+  const baseSystem =
+    'You are Athena AI, an elite academic tutor and study strategist. Never ask for or store student personal information. Return valid raw JSON matching the exact schema requested with no extra commentary outside JSON.';
+
+  switch (task) {
+    case 'tutor':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Teaching style: ${payload.style || 'socratic'}. Subject: ${payload.subject || 'General'}.`,
+        userPrompt: `Student question: ${payload.message || ''}\nRecent context: ${JSON.stringify((payload.history || []).slice(-4))}\nReturn JSON: {"text": "markdown response", "suggestedFollowUps": ["...", "...", "..."]}`
+      };
+    case 'search':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Provide rigorous academic search synthesis.`,
+        userPrompt: `Query: ${payload.query || ''}\nFilter: ${payload.filter || 'all'}\nReturn JSON: {"summary": "...", "explanation": "markdown", "keyConcepts": ["..."], "citations": [{"title": "...", "source": "...", "excerpt": "..."}], "followUps": ["..."]}`
+      };
+    case 'notes':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Generate structured study notes.`,
+        userPrompt: `Topic: ${payload.topic || ''}\nSubject: ${payload.subject || ''}\nFormat: ${payload.format || 'cornell'}\nDepth: ${payload.depth || 'standard'}\nSource Material: ${(payload.sourceText || '').slice(0, 6000)}\nReturn JSON: {"title": "...", "subject": "...", "format": "...", "cues": [{"cue": "...", "note": "..."}], "sections": [{"heading": "...", "points": ["..."]}], "summary": "...", "markdown": "..."}`
+      };
+    case 'pdf_qa':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Answer strictly using the provided document pages and cite page numbers.`,
+        userPrompt: `Document: ${payload.docTitle || 'PDF'}\nMode: ${payload.mode || 'qa'}\nQuestion: ${payload.question || ''}\nPages: ${JSON.stringify((payload.pages || []).slice(0, 12)).slice(0, 9000)}\nReturn JSON: {"answer": "markdown with page citations", "citations": [{"page": 1, "quote": "..."}]}`
+      };
+    case 'quiz':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Create accurate assessment questions with clear explanations.`,
+        userPrompt: `Topic: ${payload.topic || ''}\nSubject: ${payload.subject || ''}\nDifficulty: ${payload.difficulty || 'intermediate'}\nCount: ${payload.count || 5}\nQuestion Type: ${payload.questionType || 'mixed'}\nSource Context: ${(payload.sourceText || '').slice(0, 4000)}\nReturn JSON: {"title": "...", "subject": "...", "difficulty": "...", "questions": [{"id": "q1", "question": "...", "options": ["..."], "correctIndex": 0, "explanation": "..."}]}`
+      };
+    case 'flashcards':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Generate concise spaced-repetition flashcards.`,
+        userPrompt: `Topic: ${payload.topic || ''}\nSubject: ${payload.subject || ''}\nSource Context: ${(payload.sourceText || '').slice(0, 4000)}\nReturn JSON: {"deckTitle": "...", "subject": "...", "cards": [{"front": "...", "back": "...", "tag": "..."}]}`
+      };
+    case 'study_plan':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Build realistic, actionable study sessions.`,
+        userPrompt: `Goal: ${payload.goal || ''}\nSubject: ${payload.subject || ''}\nDays Remaining: ${payload.days || 5}\nHours/Day: ${payload.hoursPerDay || 2}\nReturn JSON: {"goal": "...", "tasks": [{"title": "...", "subject": "...", "dueLabel": "...", "priority": "high|medium|low", "durationMin": 45, "bucket": "today|upcoming"}]}`
+      };
+    case 'insights':
+      return {
+        expectJson: true,
+        systemPrompt: `${baseSystem} Provide encouraging, evidence-based study analytics insights.`,
+        userPrompt: `Metrics: ${JSON.stringify(payload)}\nReturn JSON: {"headline": "...", "strengths": ["..."], "focusAreas": ["..."], "recommendations": ["..."]}`
+      };
+    default:
+      return {
+        expectJson: true,
+        systemPrompt: baseSystem,
+        userPrompt: JSON.stringify(payload)
+      };
+  }
+}
+
+function safeParseResponse(task, rawText, fallbackFn) {
+  if (typeof rawText === 'object' && rawText !== null) return rawText;
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  try {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    return JSON.parse(cleaned);
+  } catch {
+    if (task === 'tutor') {
+      return { text: rawText, suggestedFollowUps: ['Ask a follow-up', 'Quiz me on this'] };
+    }
+    return fallbackFn();
+  }
+}
+
+module.exports = { buildPrompts, safeParseResponse };
+```
+
+#### `server/ai/providerRouter.js`
+```javascript
+const GeminiProvider = require('./providers/geminiProvider');
+const OpenAIProvider = require('./providers/openaiProvider');
+const AnthropicProvider = require('./providers/anthropicProvider');
+const OllamaProvider = require('./providers/ollamaProvider');
+const DemoProvider = require('./providers/demoProvider');
+const DemoEngine = require('../../shared/demoEngine');
+const { buildPrompts, safeParseResponse } = require('./promptBuilder');
+
+const AUTO_TASK_PREFERENCES = {
+  pdf_qa: ['anthropic', 'gemini', 'openai', 'ollama', 'demo'],
+  notes: ['anthropic', 'gemini', 'openai', 'ollama', 'demo'],
+  tutor: ['gemini', 'openai', 'anthropic', 'ollama', 'demo'],
+  search: ['gemini', 'openai', 'anthropic', 'ollama', 'demo'],
+  quiz: ['openai', 'gemini', 'anthropic', 'ollama', 'demo'],
+  flashcards: ['openai', 'gemini', 'anthropic', 'ollama', 'demo'],
+  study_plan: ['openai', 'anthropic', 'gemini', 'ollama', 'demo'],
+  insights: ['gemini', 'anthropic', 'openai', 'ollama', 'demo']
+};
+
+class ProviderRouter {
+  constructor() {
+    this.providers = {
+      gemini: new GeminiProvider(),
+      openai: new OpenAIProvider(),
+      anthropic: new AnthropicProvider(),
+      ollama: new OllamaProvider(),
+      demo: new DemoProvider()
+    };
+  }
+
+  getCatalog() {
+    return {
+      routingPolicy: AUTO_TASK_PREFERENCES,
+      providers: Object.values(this.providers).map((p) => p.getMetadata())
+    };
+  }
+
+  selectOrder(task, mode = 'auto', manualProvider = 'demo') {
+    const autoList = AUTO_TASK_PREFERENCES[task] || ['gemini', 'openai', 'anthropic', 'ollama', 'demo'];
+    if (mode === 'manual' && this.providers[manualProvider]) {
+      return [manualProvider, ...autoList.filter((id) => id !== manualProvider)];
+    }
+    return autoList;
+  }
+
+  async execute({ task, mode = 'auto', provider = 'demo', payload = {} }) {
+    const candidates = this.selectOrder(task, mode, provider);
+    const { systemPrompt, userPrompt, expectJson } = buildPrompts(task, payload);
+    const started = Date.now();
+    const attempts = [];
+
+    for (const candidateId of candidates) {
+      const adapter = this.providers[candidateId];
+      if (!adapter || !adapter.isConfigured()) {
+        attempts.push({ id: candidateId, status: 'unconfigured' });
+        continue;
+      }
+
+      try {
+        const raw = await adapter.generate({
+          task,
+          systemPrompt,
+          userPrompt,
+          expectJson,
+          payload
+        });
+        const data = safeParseResponse(task, raw, () => DemoEngine.runTask(task, payload));
+        return {
+          data,
+          meta: {
+            mode,
+            requestedProvider: mode === 'manual' ? provider : 'auto',
+            activeProvider: adapter.id,
+            providerName: adapter.displayName,
+            model: adapter.model,
+            latencyMs: Date.now() - started,
+            fallbackUsed: mode === 'manual' && adapter.id !== provider
+          }
+        };
+      } catch (err) {
+        attempts.push({ id: candidateId, status: 'error', reason: err.message });
+      }
+    }
+
+    const fallbackData = DemoEngine.runTask(task, payload);
+    return {
+      data: fallbackData,
+      meta: {
+        mode,
+        requestedProvider: mode === 'manual' ? provider : 'auto',
+        activeProvider: 'demo',
+        providerName: 'Athena Demo Engine',
+        model: 'athena-edu-sandbox-v1',
+        latencyMs: Date.now() - started,
+        fallbackUsed: true,
+        attempts
+      }
+    };
+  }
+}
+
+module.exports = ProviderRouter;
+```
+
+#### `server/index.js`
+```javascript
+require('dotenv').config();
+const path = require('path');
+const express = require('express');
+const ProviderRouter = require('./ai/providerRouter');
+
+const app = express();
+const router = new ProviderRouter();
+const PORT = Number(process.env.PORT) || 3000;
+
+const ALLOWED_TASKS = new Set([
+  'tutor',
+  'search',
+  'notes',
+  'pdf_qa',
+  'quiz',
+  'flashcards',
+  'study_plan',
+  'insights'
+]);
+
+// Security headers & zero-tracking defaults
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+app.use(express.json({ limit: '1mb' }));
+
+// Strip accidental PII (emails, phone numbers, SSNs) before any AI provider call
+function redactPii(value) {
+  if (typeof value === 'string') {
+    return value
+      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
+      .replace(/\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, '[REDACTED_PHONE]')
+      .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_ID]');
+  }
+  if (Array.isArray(value)) return value.map(redactPii);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactPii(v);
+    return out;
+  }
+  return value;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'Athena AI Server Gateway',
+    piiCollection: false,
+    frontendKeysExposed: false
+  });
+});
+
+app.get('/api/providers', (_req, res) => {
+  res.json(router.getCatalog());
+});
+
+app.post('/api/ai/generate', async (req, res) => {
+  const { task, mode = 'auto', provider = 'demo', payload = {} } = req.body || {};
+
+  if (!ALLOWED_TASKS.has(task)) {
+    return res.status(400).json({ error: 'Unsupported educational AI task.' });
+  }
+
+  try {
+    const sanitizedPayload = redactPii(payload);
+    const result = await router.execute({
+      task,
+      mode: mode === 'manual' ? 'manual' : 'auto',
+      provider,
+      payload: sanitizedPayload
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: 'AI Gateway processing error', detail: err.message });
+  }
+});
+
+// Serve frontend and shared Demo Engine
+app.use('/shared', express.static(path.join(__dirname, '../shared')));
+app.use(express.static(path.join(__dirname, '../public')));
+
+app.get('*', (_req, res) => {
+  res.sendFile(path.join(__dirname, '../public/index.html'));
+});
+
+app.listen(PORT, () => {
+  console.log(`Athena AI running securely at http://localhost:${PORT}`);
+});
+```
+
+---
+
+### 4. Frontend Application (Navy, White & Violet Theme)
+
+#### `public/index.html`
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Athena AI — Student Intelligence Workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Midnight Navy Navigation Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none">
+            <path d="M14 3L25 9.5V18.5L14 25L3 18.5V9.5L14 3Z" stroke="currentColor" stroke-width="2" />
+            <path d="M14 8L19.5 19H8.5L14 8Z" fill="currentColor" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">Athena AI</span>
+          <span class="brand-sub">Scholar Workspace</span>
+        </div>
+        <button id="close-sidebar-btn" class="icon-btn mobile-only" aria-label="Close navigation">&times;</button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-group-label">Workspace</div>
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">⌂</span><span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="tutor">
+          <span class="nav-icon">◈</span><span>AI Tutor</span>
+        </button>
+        <button class="nav-item" data-view="search">
+          <span class="nav-icon">⌕</span><span>AI Search</span>
+        </button>
+
+        <div class="nav-group-label">Study Studio</div>
+        <button class="nav-item" data-view="notes">
+          <span class="nav-icon">▤</span><span>Notes Generator</span>
+        </button>
+        <button class="nav-item" data-view="pdf">
+          <span class="nav-icon">▣</span><span>PDF Study</span>
+        </button>
+        <button class="nav-item" data-view="quiz">
+          <span class="nav-icon">✓</span><span>Quiz Generator</span>
+        </button>
+        <button class="nav-item" data-view="flashcards">
+          <span class="nav-icon">❐</span><span>Flashcards</span>
+        </button>
+
+        <div class="nav-group-label">Performance & AI</div>
+        <button class="nav-item" data-view="planner">
+          <span class="nav-icon">◷</span><span>Study Planner</span>
+        </button>
+        <button class="nav-item" data-view="progress">
+          <span class="nav-icon">▲</span><span>Progress Tracker</span>
+        </button>
+        <button class="nav-item" data-view="providers">
+          <span class="nav-icon">⚙</span><span>AI Engine &amp; Routing</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="privacy-card">
+          <div class="privacy-pill">● Privacy Shield Active</div>
+          <p>Demo profile only. Zero student PII collected. Server-side AI keys.</p>
+        </div>
+        <button id="reset-demo-btn" class="btn-outline-dark btn-sm full-width">Reset Demo Data</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-sidebar-btn" class="icon-btn mobile-only" aria-label="Open navigation">☰</button>
+          <div>
+            <h1 id="page-title" class="page-title">Student Dashboard</h1>
+            <p id="page-subtitle" class="page-subtitle">Anonymous Demo Session · STEM Honors Track</p>
+          </div>
+        </div>
+
+        <form id="global-search-form" class="topbar-search" role="search">
+          <input id="global-search-input" type="search" placeholder="Search concepts, formulas, or topics..." aria-label="Quick Academic Search" />
+          <button type="submit" class="btn-violet btn-sm">Ask</button>
+        </form>
+
+        <div class="topbar-actions">
+          <button id="topbar-timer-pill" class="chip-pill timer-pill" title="Focus Pomodoro Timer">
+            <span>◷</span>
+            <span id="topbar-timer-display">25:00</span>
+          </button>
+
+          <div class="provider-dropdown-wrap">
+            <button id="provider-pill-btn" class="chip-pill provider-pill" type="button" aria-expanded="false">
+              <span class="status-dot"></span>
+              <span id="provider-pill-label">AI: Auto</span>
+              <span class="caret">▾</span>
+            </button>
+
+            <div id="provider-popover" class="provider-popover hidden" role="dialog" aria-label="Quick AI Provider Switcher">
+              <div class="popover-header">
+                <strong>AI Routing Mode</strong>
+                <span class="badge-soft">Server-Secured</span>
+              </div>
+              <div class="segmented-control" id="popover-mode-switch">
+                <button type="button" data-mode="auto" class="active">Automatic</button>
+                <button type="button" data-mode="manual">Manual</button>
+              </div>
+              <div id="popover-provider-list" class="popover-provider-list"></div>
+              <button type="button" class="btn-ghost btn-sm full-width" data-view-jump="providers">Open Full AI Architecture →</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="content-area">
+        <!-- 1. DASHBOARD -->
+        <section id="view-dashboard" class="view-section active">
+          <div class="hero-banner">
+            <div class="hero-copy">
+              <span class="hero-badge">Academic Focus · Demo Workspace</span>
+              <h2>Welcome back, Scholar. Ready for deep mastery?</h2>
+              <p>Your workspace adapts automatically across tutoring, PDF analysis, spaced repetition, and exam prep—with zero personal data stored.</p>
+              <div class="hero-cta-row">
+                <button class="btn-violet" data-view-jump="tutor">Start AI Tutor Session</button>
+                <button class="btn-white-outline" data-view-jump="pdf">Open PDF Study Lab</button>
+              </div>
+            </div>
+            <div class="hero-stats-cluster">
+              <div class="hero-stat-box">
+                <span class="stat-label">Study Streak</span>
+                <strong id="dash-streak">12 Days</strong>
+              </div>
+              <div class="hero-stat-box">
+                <span class="stat-label">Quiz Average</span>
+                <strong id="dash-quiz-avg">86%</strong>
+              </div>
+              <div class="hero-stat-box">
+                <span class="stat-label">Cards Mastered</span>
+                <strong id="dash-cards-mastered">42</strong>
+              </div>
+              <div class="hero-stat-box">
+                <span class="stat-label">Tasks Done</span>
+                <strong id="dash-tasks-done">3 / 6</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-header">
+            <h3>Quick Launch Tools</h3>
+            <span class="muted">Every module connected to live AI routing</span>
+          </div>
+          <div class="quick-launch-grid">
+            <button class="launch-card" data-view-jump="tutor">
+              <span class="launch-icon">◈</span>
+              <strong>AI Tutor</strong>
+              <span>Socratic &amp; step-by-step help</span>
+            </button>
+            <button class="launch-card" data-view-jump="search">
+              <span class="launch-icon">⌕</span>
+              <strong>AI Search</strong>
+              <span>Cited academic explanations</span>
+            </button>
+            <button class="launch-card" data-view-jump="notes">
+              <span class="launch-icon">▤</span>
+              <strong>Notes Studio</strong>
+              <span>Cornell &amp; outline synthesis</span>
+            </button>
+            <button class="launch-card" data-view-jump="pdf">
+              <span class="launch-icon">▣</span>
+              <strong>PDF Study</strong>
+              <span>Upload &amp; interrogate papers</span>
+            </button>
+            <button class="launch-card" data-view-jump="quiz">
+              <span class="launch-icon">✓</span>
+              <strong>Quiz Builder</strong>
+              <span>Adaptive exam simulations</span>
+            </button>
+            <button class="launch-card" data-view-jump="flashcards">
+              <span class="launch-icon">❐</span>
+              <strong>Flashcards</strong>
+              <span>SM-2 spaced repetition</span>
+            </button>
+          </div>
+
+          <div class="dashboard-split">
+            <div class="card">
+              <div class="card-header">
+                <h3>Today’s Priority Study Plan</h3>
+                <button class="btn-link" data-view-jump="planner">Manage Planner →</button>
+              </div>
+              <div id="dash-tasks-list" class="task-compact-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Continue Studying</h3>
+                <button class="btn-link" data-view-jump="progress">Analytics →</button>
+              </div>
+              <div id="dash-continue-list" class="continue-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. AI TUTOR -->
+        <section id="view-tutor" class="view-section">
+          <div class="module-toolbar card">
+            <div class="toolbar-group">
+              <label>Subject
+                <select id="tutor-subject">
+                  <option value="Biology">Biology</option>
+                  <option value="Linear Algebra & Calculus">Linear Algebra &amp; Calculus</option>
+                  <option value="Computer Science">Computer Science</option>
+                  <option value="Macroeconomics">Macroeconomics</option>
+                  <option value="Physics">Physics</option>
+                  <option value="General Studies">General Studies</option>
+                </select>
+              </label>
+              <div>
+                <span class="field-label">Teaching Style</span>
+                <div class="segmented-control" id="tutor-style-switch">
+                  <button type="button" data-style="socratic" class="active">Socratic</button>
+                  <button type="button" data-style="step-by-step">Step-by-Step</button>
+                  <button type="button" data-style="exam-coach">Exam Coach</button>
+                </div>
+              </div>
+            </div>
+            <button id="tutor-clear-btn" class="btn-outline btn-sm" type="button">New Thread</button>
+          </div>
+
+          <div class="tutor-layout card">
+            <div class="starter-pills" id="tutor-starters">
+              <button type="button" class="pill-btn" data-prompt="Explain eigenvalues and eigenvectors geometrically.">Explain eigenvalues geometrically</button>
+              <button type="button" class="pill-btn" data-prompt="Walk me through oxidative phosphorylation and ATP yield.">ATP synthesis breakdown</button>
+              <button type="button" class="pill-btn" data-prompt="Why is quicksort O(n log n) average but O(n^2) worst case?">Quicksort complexity</button>
+              <button type="button" class="pill-btn" data-prompt="How does monetary expansion shift the LM curve?">IS-LM monetary policy</button>
+            </div>
+
+            <div id="tutor-messages" class="chat-stream" aria-live="polite"></div>
+
+            <form id="tutor-form" class="chat-composer">
+              <textarea id="tutor-input" rows="2" placeholder="Ask a concept question, paste a proof step, or test your reasoning..."></textarea>
+              <button id="tutor-send-btn" type="submit" class="btn-violet">Send to Tutor</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- 3. AI SEARCH -->
+        <section id="view-search" class="view-section">
+          <div class="card search-hero-card">
+            <form id="search-form" class="search-bar-lg">
+              <input id="search-input" type="text" placeholder="Search any academic topic (e.g., Entropy in Thermodynamics, Bayes Theorem, CRISPR)..." />
+              <button type="submit" class="btn-violet">Search Knowledge</button>
+            </form>
+            <div class="filter-row" id="search-filters">
+              <button type="button" class="filter-chip active" data-filter="all">All Academic</button>
+              <button type="button" class="filter-chip" data-filter="definition">Formal Definition</button>
+              <button type="button" class="filter-chip" data-filter="formula">Formulas &amp; Proofs</button>
+              <button type="button" class="filter-chip" data-filter="sources">Primary Citations</button>
+              <button type="button" class="filter-chip" data-filter="compare">Compare &amp; Contrast</button>
+            </div>
+            <div class="search-history-row" id="search-history-pills"></div>
+          </div>
+
+          <div id="search-results-container" class="search-results-area"></div>
+        </section>
+
+        <!-- 4. NOTES GENERATOR -->
+        <section id="view-notes" class="view-section">
+          <div class="two-col-studio">
+            <div class="studio-sidebar card">
+              <h3>Generate Structured Notes</h3>
+              <form id="notes-form" class="stack-form">
+                <label>Topic / Lecture Title
+                  <input id="notes-topic" type="text" placeholder="e.g., Synaptic Transmission & Action Potentials" required />
+                </label>
+                <div class="form-row-2">
+                  <label>Subject
+                    <select id="notes-subject">
+                      <option>Biology</option>
+                      <option>Linear Algebra</option>
+                      <option>Computer Science</option>
+                      <option>Macroeconomics</option>
+                      <option>Physics</option>
+                    </select>
+                  </label>
+                  <label>Format
+                    <select id="notes-format">
+                      <option value="cornell">Cornell Notes</option>
+                      <option value="outline">Structured Outline</option>
+                      <option value="cheatsheet">Exam Cheat Sheet</option>
+                    </select>
+                  </label>
+                </div>
+                <label>Depth
+                  <select id="notes-depth">
+                    <option value="concise">Concise Revision</option>
+                    <option value="standard" selected>Standard Lecture</option>
+                    <option value="deep">Deep Synthesis</option>
+                  </select>
+                </label>
+                <label>Paste Lecture Text / Transcript (Optional)
+                  <textarea id="notes-source-text" rows="4" placeholder="Paste raw notes or transcript to synthesize cleanly..."></textarea>
+                </label>
+                <button type="submit" class="btn-violet full-width">Generate Notes</button>
+              </form>
+
+              <div class="divider"></div>
+              <div class="card-header">
+                <h4>Saved Demo Notes</h4>
+              </div>
+              <div id="saved-notes-list" class="saved-items-list"></div>
+            </div>
+
+            <div class="studio-canvas card" id="notes-viewer-panel"></div>
+          </div>
+        </section>
+
+        <!-- 5. PDF STUDY -->
+        <section id="view-pdf" class="view-section">
+          <div class="pdf-top-bar card">
+            <div class="pdf-doc-selector" id="pdf-doc-pills"></div>
+            <label class="upload-btn-label">
+              <input id="pdf-upload-input" type="file" accept=".pdf,.txt,.md" hidden />
+              <span>+ Upload PDF / TXT</span>
+            </label>
+          </div>
+
+          <div class="pdf-split-workspace">
+            <div class="card pdf-reader-pane">
+              <div class="pdf-reader-controls">
+                <div>
+                  <strong id="pdf-active-title">Document Title</strong>
+                  <span id="pdf-page-indicator" class="badge-soft">Page 1 of 1</span>
+                </div>
+                <div class="pdf-page-nav">
+                  <input id="pdf-keyword-search" type="search" placeholder="Find in page..." class="input-sm" />
+                  <button id="pdf-prev-page" type="button" class="btn-outline btn-sm">‹ Prev</button>
+                  <button id="pdf-next-page" type="button" class="btn-outline btn-sm">Next ›</button>
+                </div>
+              </div>
+              <div id="pdf-page-content" class="pdf-page-surface"></div>
+            </div>
+
+            <div class="card pdf-copilot-pane">
+              <div class="tabs-bar" id="pdf-copilot-tabs">
+                <button type="button" class="tab-btn active" data-pdftab="qa">Ask Document</button>
+                <button type="button" class="tab-btn" data-pdftab="summary">Summarize</button>
+                <button type="button" class="tab-btn" data-pdftab="terms">Key Terms</button>
+                <button type="button" class="tab-btn" data-pdftab="quiz">Make Quiz</button>
+              </div>
+              <div id="pdf-copilot-body" class="pdf-copilot-body"></div>
+              <form id="pdf-qa-form" class="pdf-qa-form">
+                <input id="pdf-qa-input" type="text" placeholder="Ask a question grounded in this PDF..." />
+                <button type="submit" class="btn-violet btn-sm">Ask</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. QUIZ GENERATOR -->
+        <section id="view-quiz" class="view-section">
+          <div class="card quiz-builder-bar">
+            <form id="quiz-generate-form" class="quiz-form-grid">
+              <label>Quiz Topic
+                <input id="quiz-topic" type="text" placeholder="e.g., Cellular Respiration & ATP" required />
+              </label>
+              <label>Subject
+                <select id="quiz-subject">
+                  <option>Biology</option>
+                  <option>Linear Algebra</option>
+                  <option>Computer Science</option>
+                  <option>Macroeconomics</option>
+                  <option>Physics</option>
+                </select>
+              </label>
+              <label>Difficulty
+                <select id="quiz-difficulty">
+                  <option value="foundations">Foundations</option>
+                  <option value="intermediate" selected>Intermediate</option>
+                  <option value="exam-hard">Exam-Hard</option>
+                </select>
+              </label>
+              <label>Questions
+                <select id="quiz-count">
+                  <option value="3">3 Questions</option>
+                  <option value="5" selected>5 Questions</option>
+                  <option value="8">8 Questions</option>
+                </select>
+              </label>
+              <label>Type
+                <select id="quiz-type">
+                  <option value="mixed">Mixed</option>
+                  <option value="mcq">Multiple Choice</option>
+                  <option value="tf">True / False</option>
+                </select>
+              </label>
+              <button type="submit" class="btn-violet align-end">Generate Quiz</button>
+            </form>
+            <div class="preset-quiz-row" id="preset-quizzes-row"></div>
+          </div>
+
+          <div id="quiz-arena" class="card quiz-arena"></div>
+        </section>
+
+        <!-- 7. FLASHCARDS -->
+        <section id="view-flashcards" class="view-section">
+          <div class="two-col-studio">
+            <div class="studio-sidebar card">
+              <div class="card-header">
+                <h3>Flashcard Decks</h3>
+                <button id="toggle-deck-gen-btn" type="button" class="btn-violet btn-sm">+ AI Deck</button>
+              </div>
+              <form id="deck-generate-form" class="stack-form hidden-box hidden">
+                <input id="deck-gen-topic" type="text" placeholder="Topic for AI deck (e.g., Big-O Notation)" required />
+                <select id="deck-gen-subject">
+                  <option>Computer Science</option>
+                  <option>Biology</option>
+                  <option>Linear Algebra</option>
+                  <option>Macroeconomics</option>
+                  <option>Physics</option>
+                </select>
+                <button type="submit" class="btn-violet btn-sm full-width">Build Deck with AI</button>
+              </form>
+
+              <div id="flashcard-decks-list" class="saved-items-list"></div>
+
+              <div class="divider"></div>
+              <h4>Add Card to Active Deck</h4>
+              <form id="add-card-form" class="stack-form">
+                <input id="new-card-front" type="text" placeholder="Front prompt / question..." required />
+                <input id="new-card-back" type="text" placeholder="Back answer / definition..." required />
+                <button type="submit" class="btn-outline btn-sm full-width">Add Card</button>
+              </form>
+            </div>
+
+            <div class="studio-canvas card" id="flashcards-arena"></div>
+          </div>
+        </section>
+
+        <!-- 8. STUDY PLANNER -->
+        <section id="view-planner" class="view-section">
+          <div class="planner-top-grid">
+            <div class="card pomodoro-card">
+              <div class="card-header">
+                <h3>Focus Timer</h3>
+                <div class="segmented-control" id="pomodoro-mode-switch">
+                  <button type="button" data-mins="25" class="active">25m Focus</button>
+                  <button type="button" data-mins="5">5m Break</button>
+                </div>
+              </div>
+              <div class="pomodoro-display" id="planner-timer-display">25:00</div>
+              <div class="pomodoro-actions">
+                <button id="timer-start-btn" type="button" class="btn-violet">Start</button>
+                <button id="timer-reset-btn" type="button" class="btn-outline">Reset</button>
+                <button id="timer-log-btn" type="button" class="btn-ghost">+ Log 25m Study</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>AI Study Plan Builder</h3>
+              <form id="ai-plan-form" class="plan-builder-grid">
+                <label>Exam or Milestone Goal
+                  <input id="plan-goal" type="text" placeholder="e.g., Linear Algebra Midterm" required />
+                </label>
+                <label>Subject
+                  <select id="plan-subject">
+                    <option>Linear Algebra</option>
+                    <option>Biology</option>
+                    <option>Computer Science</option>
+                    <option>Macroeconomics</option>
+                    <option>Physics</option>
+                  </select>
+                </label>
+                <label>Days Left
+                  <input id="plan-days" type="number" min="2" max="14" value="5" />
+                </label>
+                <label>Hours / Day
+                  <input id="plan-hours" type="number" min="1" max="8" value="2" />
+                </label>
+                <button type="submit" class="btn-violet align-end">Build Schedule</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="planner-controls">
+              <div class="filter-row" id="planner-filters">
+                <button type="button" class="filter-chip active" data-pfilter="all">All Tasks</button>
+                <button type="button" class="filter-chip" data-pfilter="today">Today</button>
+                <button type="button" class="filter-chip" data-pfilter="upcoming">Upcoming</button>
+                <button type="button" class="filter-chip" data-pfilter="done">Completed</button>
+              </div>
+              <form id="add-task-form" class="inline-task-form">
+                <input id="new-task-title" type="text" placeholder="Add study task..." required />
+                <select id="new-task-subject">
+                  <option>Biology</option>
+                  <option>Linear Algebra</option>
+                  <option>Computer Science</option>
+                  <option>Macroeconomics</option>
+                </select>
+                <select id="new-task-priority">
+                  <option value="high">High</option>
+                  <option value="medium" selected>Medium</option>
+                  <option value="low">Low</option>
+                </select>
+                <button type="submit" class="btn-violet btn-sm">Add</button>
+              </form>
+            </div>
+            <div id="planner-tasks-list" class="planner-tasks-list"></div>
+          </div>
+        </section>
+
+        <!-- 9. PROGRESS TRACKER -->
+        <section id="view-progress" class="view-section">
+          <div class="kpi-grid" id="progress-kpis"></div>
+
+          <div class="dashboard-split">
+            <div class="card">
+              <div class="card-header">
+                <h3>Weekly Study Hours</h3>
+                <span class="badge-soft">Last 7 Days</span>
+              </div>
+              <div id="weekly-hours-chart" class="chart-container"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Subject Mastery Breakdown</h3>
+                <span class="badge-soft">Live Synced</span>
+              </div>
+              <div id="subject-mastery-bars" class="mastery-list"></div>
+            </div>
+          </div>
+
+          <div class="dashboard-split">
+            <div class="card">
+              <div class="card-header">
+                <h3>AI Diagnostic Insights</h3>
+                <button id="refresh-insights-btn" type="button" class="btn-violet btn-sm">Analyze Progress</button>
+              </div>
+              <div id="progress-insights-box"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Recent Quiz &amp; Study Activity</h3>
+              </div>
+              <div id="progress-activity-log" class="activity-log"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 10. AI ENGINE & PROVIDERS -->
+        <section id="view-providers" class="view-section">
+          <div class="card security-banner">
+            <div>
+              <span class="badge-soft">Modular Server-Side Architecture</span>
+              <h3>AI Provider Orchestration &amp; Privacy Guardrails</h3>
+              <p>Providers connect exclusively through backend adapters (<code>/api/ai/generate</code>) using server environment variables. Frontend code holds zero API secrets and transmits zero real student PII.</p>
+            </div>
+            <div id="gateway-health-badge" class="health-badge">Checking Gateway...</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Provider Selection Mode</h3>
+                <p class="muted">Switch seamlessly between intelligent task-based routing and manual provider override.</p>
+              </div>
+              <div class="segmented-control" id="providers-mode-switch">
+                <button type="button" data-mode="auto" class="active">Automatic Routing</button>
+                <button type="button" data-mode="manual">Manual Selection</button>
+              </div>
+            </div>
+            <div id="providers-cards-grid" class="providers-grid"></div>
+          </div>
+
+          <div class="card">
+            <h3>Automatic Task Routing Policy</h3>
+            <p class="muted">When Automatic mode is active, Athena AI selects the highest-priority configured model tailored to each study task, with seamless fallback.</p>
+            <div id="routing-matrix-table" class="table-wrap"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script src="js/demoEngine.js" onerror="this.onerror=null;this.src='/shared/demoEngine.js'"></script>
+  <script src="/shared/demoEngine.js"></script>
+  <script src="js/demoData.js"></script>
+  <script src="js/pdfEngine.js"></script>
+  <script src="js/apiClient.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
+```
+
+> **Note on `<script src="/shared/demoEngine.js">`**: When running via Express (`npm start`), `/shared/demoEngine.js` loads cleanly. If someone opens `public/index.html` directly without Node, `js/apiClient.js` also contains a clean inline fallback guard or you can copy `shared/demoEngine.js` into `public/js/demoEngine.js`. Even simpler: let's keep `public/js/demoEngine.js` out and make sure `apiClient.js` gracefully checks `window.AthenaDemoEngine` and handles pure static fallback seamlessly (let's include a compact fallback inside `apiClient.js` just in case `/shared/demoEngine.js` isn't reachable over `file://`!). That guarantees zero errors in any environment.
+
+#### `public/styles.css`
+```css
+:root {
+  --navy-950: #070d1f;
+  --navy-900: #0b132b;
+  --navy-800: #142147;
+  --navy-700: #1e293b;
+  --violet-700: #5b21b6;
+  --violet-600: #6d28d9;
+  --violet-500: #7c3aed;
+  --violet-400: #8b5cf6;
+  --violet-100: #ede9fe;
+  --violet-50: #f5f3ff;
+  --white: #ffffff;
+  --surface: #f8fafc;
+  --surface-alt: #f1f5f9;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --text-muted: #64748b;
+  --emerald: #10b981;
+  --amber: #f59e0b;
+  --rose: #ef4444;
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 8px;
+  --shadow-card: 0 4px 20px -4px rgba(11, 19, 43, 0.06);
+  --shadow-glow: 0 8px 24px -4px rgba(124, 58, 237, 0.32);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+  font-size: 0.93rem;
+}
+
+h1, h2, h3, h4, p { margin: 0; }
+
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+}
+
+/* Sidebar — Deep Navy */
+.sidebar {
+  width: 264px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, var(--navy-950) 0%, var(--navy-900) 60%, var(--navy-800) 100%);
+  color: var(--white);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 14px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  z-index: 40;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px 20px;
+}
+
+.brand-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, var(--violet-500), var(--violet-700));
+  display: grid;
+  place-items: center;
+  color: var(--white);
+  box-shadow: var(--shadow-glow);
+}
+
+.brand-mark svg { width: 22px; height: 22px; }
+.brand-name { display: block; font-weight: 800; font-size: 1.08rem; letter-spacing: -0.02em; }
+.brand-sub { display: block; font-size: 0.74rem; color: #94a3b8; }
+
+.sidebar-nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+
+.nav-group-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #64748b;
+  font-weight: 700;
+  padding: 14px 12px 4px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  padding: 10px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  text-align: left;
+  transition: background 0.18s, color 0.18s, transform 0.12s;
+}
+
+.nav-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--white);
+}
+
+.nav-item.active {
+  background: linear-gradient(135deg, var(--violet-500), var(--violet-600));
+  color: var(--white);
+  box-shadow: var(--shadow-glow);
+}
+
+.nav-icon { width: 18px; text-align: center; font-size: 1rem; }
+
+.sidebar-footer { margin-top: 16px; display: flex; flex-direction: column; gap: 10px; }
+
+.privacy-card {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(139, 92, 246, 0.25);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+
+.privacy-pill {
+  color: #34d399;
+  font-size: 0.74rem;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.privacy-card p { font-size: 0.76rem; color: #94a3b8; line-height: 1.4; }
+
+/* Main Column & Topbar */
+.main-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
+.topbar-left { display: flex; align-items: center; gap: 12px; }
+.page-title { font-size: 1.15rem; font-weight: 800; color: var(--navy-900); }
+.page-subtitle { font-size: 0.78rem; color: var(--text-muted); }
+
+.topbar-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 400px;
+}
+
+.topbar-search input {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
+
+.chip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--white);
+  color: var(--navy-900);
+  font-weight: 600;
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.chip-pill:hover { border-color: var(--violet-400); background: var(--violet-50); }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); }
+
+.provider-dropdown-wrap { position: relative; }
+
+.provider-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 300px;
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 18px 40px -8px rgba(11, 19, 43, 0.22);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 50;
+}
+
+.popover-header { display: flex; justify-content: space-between; align-items: center; font-size: 0.88rem; }
+
+.popover-provider-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+
+.popover-provider-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.popover-provider-item.active {
+  border-color: var(--violet-500);
+  background: var(--violet-50);
+}
+
+/* Content Area & Cards */
+.content-area {
+  padding: 24px;
+  max-width: 1400px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.view-section { display: none; flex-direction: column; gap: 20px; }
+.view-section.active { display: flex; animation: fadeIn 0.2s ease; }
+
+@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+.card {
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.section-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.muted { color: var(--text-muted); font-size: 0.86rem; }
+
+/* Buttons & Inputs */
+.btn-violet {
+  background: linear-gradient(135deg, var(--violet-500), var(--violet-600));
+  color: var(--white);
+  border: 0;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s, box-shadow 0.15s;
+}
+
+.btn-violet:hover { box-shadow: var(--shadow-glow); transform: translateY(-1px); }
+.btn-violet:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+
+.btn-outline {
+  background: var(--white);
+  color: var(--navy-900);
+  border: 1px solid var(--border);
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-outline:hover { border-color: var(--violet-400); color: var(--violet-700); }
+
+.btn-outline-dark {
+  background: transparent;
+  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-outline-dark:hover { border-color: var(--violet-400); color: var(--white); }
+
+.btn-white-outline {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--white);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-ghost {
+  background: var(--violet-50);
+  color: var(--violet-700);
+  border: 1px solid var(--violet-100);
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-link {
+  background: none;
+  border: 0;
+  color: var(--violet-600);
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+.btn-sm { padding: 6px 11px; font-size: 0.82rem; border-radius: 8px; }
+.full-width { width: 100%; }
+
+.icon-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  font-size: 1.1rem;
+  color: inherit;
+}
+
+input[type="text"], input[type="search"], input[type="number"], select, textarea {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--white);
+  color: var(--text);
+  outline: none;
+}
+
+input:focus, select:focus, textarea:focus {
+  border-color: var(--violet-500);
+  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.14);
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--navy-700);
+}
+
+.field-label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--navy-700); margin-bottom: 5px; }
+
+.badge-soft {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--violet-50);
+  color: var(--violet-700);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.segmented-control {
+  display: inline-flex;
+  background: var(--surface-alt);
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+
+.segmented-control button {
+  border: 0;
+  background: transparent;
+  padding: 6px 11px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.segmented-control button.active {
+  background: var(--white);
+  color: var(--violet-700);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+/* Dashboard */
+.hero-banner {
+  background: linear-gradient(135deg, var(--navy-900) 0%, #1a1f4b 58%, #4c1d95 100%);
+  color: var(--white);
+  border-radius: 20px;
+  padding: 28px;
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 24px;
+  align-items: center;
+  box-shadow: 0 14px 36px -10px rgba(11, 19, 43, 0.35);
+}
+
+.hero-badge {
+  display: inline-block;
+  background: rgba(139, 92, 246, 0.25);
+  border: 1px solid rgba(167, 139, 250, 0.4);
+  color: #e9d5ff;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  margin-bottom: 10px;
+}
+
+.hero-copy h2 { font-size: 1.55rem; font-weight: 800; line-height: 1.25; margin-bottom: 8px; }
+.hero-copy p { color: #cbd5e1; font-size: 0.94rem; margin-bottom: 18px; }
+.hero-cta-row { display: flex; flex-wrap: wrap; gap: 10px; }
+
+.hero-stats-cluster {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px;
+}
+
+.hero-stat-box {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 14px;
+}
+
+.hero-stat-box .stat-label { display: block; font-size: 0.75rem; color: #cbd5e1; }
+.hero-stat-box strong { font-size: 1.35rem; font-weight: 800; color: var(--white); }
+
+.quick-launch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 14px;
+}
+
+.launch-card {
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+}
+
+.launch-card:hover {
+  border-color: var(--violet-400);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card);
+}
+
+.launch-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--violet-50);
+  color: var(--violet-600);
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  margin-bottom: 6px;
+}
+
+.launch-card strong { color: var(--navy-900); font-size: 0.95rem; }
+.launch-card span:last-child { color: var(--text-muted); font-size: 0.8rem; }
+
+.dashboard-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.task-compact-list, .continue-list { display: flex; flex-direction: column; gap: 10px; }
+
+.task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.task-row-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.task-row-left input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--violet-600); cursor: pointer; }
+.task-done-text { text-decoration: line-through; color: var(--text-muted); }
+
+.continue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+
+.continue-item:hover { border-color: var(--violet-400); background: var(--violet-50); }
+
+/* AI Tutor */
+.module-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.toolbar-group { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 14px; }
+.toolbar-group select { min-width: 210px; }
+
+.tutor-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 540px;
+}
+
+.starter-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.pill-btn {
+  background: var(--violet-50);
+  color: var(--violet-700);
+  border: 1px solid var(--violet-100);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pill-btn:hover { background: var(--violet-100); }
+
+.chat-stream {
+  flex: 1;
+  min-height: 330px;
+  max-height: 480px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 8px 4px;
+}
+
+.chat-msg {
+  max-width: 82%;
+  padding: 14px 16px;
+  border-radius: 14px;
+  font-size: 0.92rem;
+}
+
+.chat-msg.user {
+  align-self: flex-end;
+  background: var(--navy-900);
+  color: var(--white);
+  border-bottom-right-radius: 4px;
+}
+
+.chat-msg.assistant {
+  align-self: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 4px;
+}
+
+.chat-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.chat-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+.chat-composer { display: flex; gap: 10px; align-items: flex-end; }
+.chat-composer textarea { flex: 1; resize: vertical; }
+
+.rich-prose h3, .rich-prose h4 { margin: 8px 0 4px; color: var(--navy-900); }
+.rich-prose ul, .rich-prose ol { margin: 6px 0 8px 18px; padding: 0; }
+.rich-prose blockquote {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--violet-500);
+  background: var(--violet-50);
+  border-radius: 0 8px 8px 0;
+}
+.rich-prose code {
+  background: var(--surface-alt);
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-size: 0.85em;
+}
+
+/* AI Search */
+.search-hero-card { display: flex; flex-direction: column; gap: 12px; }
+.search-bar-lg { display: flex; gap: 10px; }
+.search-bar-lg input { flex: 1; font-size: 1rem; padding: 12px 14px; }
+
+.filter-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.filter-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--white);
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.filter-chip.active { background: var(--violet-600); color: var(--white); border-color: var(--violet-600); }
+
+.search-history-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.search-results-area { display: flex; flex-direction: column; gap: 16px; }
+.citation-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; margin-top: 10px; }
+.citation-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+
+/* Two-Column Studios (Notes & Flashcards) */
+.two-col-studio {
+  display: grid;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.stack-form { display: flex; flex-direction: column; gap: 10px; }
+.form-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.divider { height: 1px; background: var(--border); margin: 16px 0; }
+
+.saved-items-list { display: flex; flex-direction: column; gap: 8px; max-height: 290px; overflow-y: auto; }
+.saved-item-btn {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+}
+.saved-item-btn.active { border-color: var(--violet-500); background: var(--violet-50); }
+.saved-item-btn strong { display: block; font-size: 0.88rem; color: var(--navy-900); }
+.saved-item-btn span { font-size: 0.76rem; color: var(--text-muted); }
+
+/* Cornell Notes Grid */
+.cornell-grid {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  margin-top: 14px;
+}
+.cornell-row { display: contents; }
+.cornell-cue {
+  background: var(--violet-50);
+  padding: 12px;
+  font-weight: 700;
+  font-size: 0.86rem;
+  color: var(--navy-900);
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.cornell-note {
+  background: var(--white);
+  padding: 12px;
+  font-size: 0.9rem;
+  border-bottom: 1px solid var(--border);
+}
+.cornell-summary {
+  margin-top: 14px;
+  padding: 14px;
+  background: var(--navy-900);
+  color: var(--white);
+  border-radius: 12px;
+}
+
+/* PDF Study */
+.pdf-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.pdf-doc-selector { display: flex; flex-wrap: wrap; gap: 8px; }
+.upload-btn-label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  background: var(--navy-900);
+  color: var(--white);
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pdf-split-workspace {
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 18px;
+  align-items: stretch;
+}
+
+.pdf-reader-pane, .pdf-copilot-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 520px;
+}
+
+.pdf-reader-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pdf-page-nav { display: flex; align-items: center; gap: 6px; }
+.input-sm { width: 150px !important; padding: 6px 10px !important; font-size: 0.82rem; }
+
+.pdf-page-surface {
+  flex: 1;
+  margin-top: 14px;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  max-height: 440px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-size: 0.92rem;
+  line-height: 1.7;
+}
+.pdf-page-surface mark { background: #fde68a; padding: 1px 3px; border-radius: 3px; }
+
+.tabs-bar {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+.tab-btn {
+  border: 0;
+  background: transparent;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.tab-btn.active { background: var(--violet-50); color: var(--violet-700); }
+
+.pdf-copilot-body {
+  flex: 1;
+  overflow-y: auto;
+  max-height: 390px;
+  padding: 14px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pdf-qa-form { display: flex; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+
+/* Quiz Generator */
+.quiz-form-grid {
+  display: grid;
+  grid-template-columns: 2fr 1.1fr 1fr 0.9fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+.align-end { height: 40px; }
+.preset-quiz-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+
+.quiz-progress-track {
+  height: 8px;
+  background: var(--surface-alt);
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 10px 0 18px;
+}
+.quiz-progress-fill { height: 100%; background: linear-gradient(90deg, var(--violet-500), var(--violet-700)); transition: width 0.25s; }
+
+.quiz-options-list { display: flex; flex-direction: column; gap: 10px; margin: 16px 0; }
+.quiz-option-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--white);
+  text-align: left;
+  cursor: pointer;
+  font-weight: 500;
+}
+.quiz-option-btn:hover { border-color: var(--violet-400); background: var(--violet-50); }
+.quiz-option-btn.selected { border-color: var(--violet-600); background: var(--violet-50); font-weight: 700; }
+.quiz-option-btn.correct { border-color: var(--emerald); background: #ecfdf5; color: #065f46; }
+.quiz-option-btn.wrong { border-color: var(--rose); background: #fef2f2; color: #991b1b; }
+
+.quiz-feedback-box {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+/* Flashcards 3D Flip */
+.flashcard-stage {
+  perspective: 1100px;
+  margin: 16px 0;
+}
+
+.flashcard-3d {
+  width: 100%;
+  min-height: 270px;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+  cursor: pointer;
+}
+
+.flashcard-3d.flipped { transform: rotateY(180deg); }
+
+.flashcard-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  border-radius: 18px;
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.flashcard-front {
+  background: linear-gradient(145deg, var(--navy-900), var(--navy-800));
+  color: var(--white);
+  box-shadow: 0 14px 30px -10px rgba(11, 19, 43, 0.4);
+}
+
+.flashcard-back {
+  background: linear-gradient(145deg, var(--violet-50), var(--white));
+  color: var(--navy-900);
+  border: 2px solid var(--violet-400);
+  transform: rotateY(180deg);
+}
+
+.sm2-rating-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.rate-btn {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--white);
+  font-weight: 700;
+  cursor: pointer;
+}
+.rate-btn.again { border-color: #fecaca; color: #b91c1c; background: #fef2f2; }
+.rate-btn.hard { border-color: #fde68a; color: #92400e; background: #fffbeb; }
+.rate-btn.good { border-color: #ddd6fe; color: var(--violet-700); background: var(--violet-50); }
+.rate-btn.easy { border-color: #a7f3d0; color: #065f46; background: #ecfdf5; }
+
+/* Study Planner */
+.planner-top-grid {
+  display: grid;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 18px;
+}
+
+.pomodoro-card { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.pomodoro-display {
+  font-size: 3.1rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--navy-900);
+  margin: 10px 0 16px;
+  font-variant-numeric: tabular-nums;
+}
+.pomodoro-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+
+.plan-builder-grid {
+  display: grid;
+  grid-template-columns: 2fr 1.2fr 0.8fr 0.8fr auto;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.planner-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.inline-task-form { display: flex; gap: 8px; flex-wrap: wrap; }
+.inline-task-form input { width: 220px; }
+.inline-task-form select { width: auto; }
+
+.planner-tasks-list { display: flex; flex-direction: column; gap: 10px; }
+.priority-badge { padding: 3px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; }
+.priority-high { background: #fee2e2; color: #b91c1c; }
+.priority-medium { background: #fef3c7; color: #92400e; }
+.priority-low { background: #e0e7ff; color: #3730a3; }
+
+/* Progress Tracker */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+}
+
+.kpi-card {
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+}
+.kpi-card span { font-size: 0.8rem; color: var(--text-muted); font-weight: 600; }
+.kpi-card strong { display: block; font-size: 1.75rem; font-weight: 800; color: var(--navy-900); margin-top: 4px; }
+
+.chart-container { width: 100%; min-height: 220px; }
+.mastery-list { display: flex; flex-direction: column; gap: 14px; }
+.mastery-bar-track { height: 10px; background: var(--surface-alt); border-radius: 999px; overflow: hidden; margin-top: 6px; }
+.mastery-bar-fill { height: 100%; background: linear-gradient(90deg, var(--navy-800), var(--violet-500)); border-radius: 999px; }
+
+.activity-log { display: flex; flex-direction: column; gap: 10px; max-height: 260px; overflow-y: auto; }
+.activity-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+
+/* Providers & Routing */
+.security-banner {
+  background: linear-gradient(135deg, var(--navy-900), var(--navy-800));
+  color: var(--white);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.security-banner p { color: #cbd5e1; margin-top: 6px; max-width: 720px; font-size: 0.9rem; }
+.security-banner code { background: rgba(255, 255, 255, 0.14); padding: 2px 6px; border-radius: 5px; }
+
+.health-badge {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 0.82rem;
+}
+
+.providers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+}
+
+.provider-card {
+  border: 1.5px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.provider-card.selected { border-color: var(--violet-600); background: var(--violet-50); }
+.provider-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.status-pill-ok { background: #dcfce7; color: #166534; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+.status-pill-off { background: #e2e8f0; color: #475569; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+
+.table-wrap { overflow-x: auto; margin-top: 12px; }
+table.data-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+table.data-table th, table.data-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+table.data-table th { color: var(--navy-900); background: var(--surface); }
+
+/* Utilities & Responsive */
+.hidden { display: none !important; }
+.mobile-only { display: none; }
+.sidebar-backdrop { display: none; }
+
+.toast-region {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 90;
+}
+
+.toast {
+  background: var(--navy-900);
+  color: var(--white);
+  padding: 11px 16px;
+  border-radius: 10px;
+  border-left: 4px solid var(--violet-400);
+  box-shadow: 0 10px 25px rgba(11, 19, 43, 0.25);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+@media (max-width: 1024px) {
+  .hero-banner, .dashboard-split, .two-col-studio, .pdf-split-workspace, .planner-top-grid {
+    grid-template-columns: 1fr;
+  }
+  .quiz-form-grid, .plan-builder-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .topbar-search { display: none; }
+}
+
+@media (max-width: 820px) {
+  .mobile-only { display: inline-grid; }
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translateX(-100%);
+    transition: transform 0.24s ease;
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-backdrop.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(7, 13, 31, 0.55);
+    z-index: 35;
+  }
+  .content-area { padding: 16px; }
+  .cornell-grid { grid-template-columns: 1fr; }
+  .cornell-cue { border-right: 0; }
+  .sm2-rating-row { grid-template-columns: repeat(2, 1fr); }
+}
+```
+
+#### `public/js/demoData.js`
+```javascript
+window.AthenaDemoData = {
+  createInitialState() {
+    return {
+      aiConfig: {
+        mode: 'auto',
+        manualProvider: 'demo'
+      },
+      tutor: {
+        subject: 'Biology',
+        style: 'socratic',
+        messages: [
+          {
+            id: 't1',
+            role: 'assistant',
+            providerLabel: 'Auto · Athena Demo Engine',
+            text: [
+              '### Welcome to Athena AI Tutor',
+              'I am set to **Socratic Mode**—instead of handing you bare answers, I help you reason from first principles.',
+              '',
+              'Pick a topic chip above or ask any concept question from Biology, Linear Algebra, CS, Macroeconomics, or Physics.'
+            ].join('\n'),
+            suggestedFollowUps: [
+              'Explain eigenvalues geometrically',
+              'Compare glycolysis and oxidative phosphorylation'
+            ]
+          }
+        ]
+      },
+      search: {
+        lastQuery: 'Eigenvalues and Linear Transformations',
+        filter: 'all',
+        history: ['Eigenvalues', 'Oxidative Phosphorylation', 'IS-LM Monetary Policy', 'Big-O Recurrences'],
+        result: null
+      },
+      notes: [
+        {
+          id: 'note_bio_1',
+          title: 'Cellular Respiration & ATP Coupling',
+          subject: 'Biology',
+          format: 'cornell',
+          cues: [
+            { cue: 'Where does glycolysis occur?', note: 'In the cytosol; splits 6-carbon glucose into two 3-carbon pyruvate molecules with a net yield of 2 ATP and 2 NADH.' },
+            { cue: 'What drives ATP synthase?', note: 'An electrochemical proton gradient (H+) across the inner mitochondrial membrane created by the electron transport chain.' },
+            { cue: 'Final electron acceptor?', note: 'Molecular oxygen (O2), forming water; without O2, the chain backs up and cells revert to fermentation.' }
+          ],
+          sections: [
+            { heading: 'Core Stages', points: ['Glycolysis (cytosol) → Pyruvate Oxidation → Citric Acid Cycle (matrix) → Oxidative Phosphorylation (cristae).'] },
+            { heading: 'Yield & Regulation', points: ['Phosphofructokinase (PFK) acts as the primary allosteric pacemaker inhibited by high ATP and citrate.'] }
+          ],
+          summary: 'Cellular respiration transfers high-energy electrons from glucose via NADH/FADH2 to establish a proton-motive force powering ~30–32 ATP per glucose.',
+          markdown: '# Cellular Respiration & ATP Coupling\n- Glycolysis in cytosol: net 2 ATP, 2 NADH\n- Citric Acid Cycle in mitochondrial matrix\n- Oxidative phosphorylation produces bulk ATP via chemiosmosis'
+        },
+        {
+          id: 'note_la_1',
+          title: 'Eigenvalues, Eigenvectors & Diagonalization',
+          subject: 'Linear Algebra',
+          format: 'cornell',
+          cues: [
+            { cue: 'Fundamental equation?', note: 'Av = λv for a nonzero vector v. Matrix A stretches or flips v without rotating it off its span.' },
+            { cue: 'How to solve for λ?', note: 'Solve the characteristic polynomial det(A - λI) = 0, then find the null space of (A - λI) for eigenvectors.' }
+          ],
+          sections: [
+            { heading: 'Diagonalization', points: ['If an n×n matrix has n linearly independent eigenvectors, A = PDP⁻¹ where D contains eigenvalues on the diagonal.'] }
+          ],
+          summary: 'Eigen-decomposition decouples multidimensional linear systems into independent scalar multiplications along invariant directions.',
+          markdown: '# Eigenvalues & Eigenvectors\n- Av = λv\n- Solve det(A - λI) = 0\n- Diagonalize via A = PDP⁻¹'
+        }
+      ],
+      activeNoteId: 'note_bio_1',
+      pdfs: [
+        {
+          id: 'pdf_bio',
+          title: 'Mitochondrial_Bioenergetics_Brief.pdf',
+          subject: 'Biology',
+          pages: [
+            {
+              page: 1,
+              text: 'Chapter 7: Cellular Bioenergetics & Oxidative Phosphorylation.\n\nEukaryotic cells capture chemical energy from nutrient oxidation primarily within mitochondria. In the cytosol, glycolysis converts glucose into two molecules of pyruvate, generating 2 net ATP and 2 NADH. When oxygen is available, pyruvate enters the mitochondrial matrix and undergoes oxidation to acetyl-CoA, releasing CO2 and generating additional NADH.'
+            },
+            {
+              page: 2,
+              text: 'The Electron Transport Chain & Chemiosmosis.\n\nComplexes I through IV embedded in the inner mitochondrial membrane transfer electrons from NADH and FADH2 to oxygen, the terminal electron acceptor. Proton pumping into the intermembrane space builds a steep electrochemical gradient known as the proton-motive force. ATP synthase harnesses proton flow back into the matrix to phosphorylate ADP into ATP.'
+            }
+          ]
+        },
+        {
+          id: 'pdf_cs',
+          title: 'Asymptotic_Algorithms_Notes.pdf',
+          subject: 'Computer Science',
+          pages: [
+            {
+              page: 1,
+              text: 'Lecture 4: Divide-and-Conquer & Asymptotic Complexity.\n\nBig-O notation characterizes the upper bound of an algorithm growth rate as input size n approaches infinity. Merge Sort recursively splits an array into halves and merges sorted subarrays in linear time, yielding the recurrence T(n) = 2T(n/2) + O(n), which solves to O(n log n) in all cases.'
+            },
+            {
+              page: 2,
+              text: 'Quicksort & Pivot Selection.\n\nQuicksort achieves O(n log n) expected time through randomized partitioning, making it cache-friendly in practice. However, consistently choosing the minimum or maximum element as pivot degrades performance to O(n^2). Balanced binary search trees such as Red-Black trees preserve O(log n) search, insert, and delete guarantees.'
+            }
+          ]
+        }
+      ],
+      activePdfId: 'pdf_bio',
+      activePdfPage: 1,
+      quizzes: [
+        {
+          id: 'quiz_demo_1',
+          title: 'Cellular Bioenergetics Check',
+          subject: 'Biology',
+          difficulty: 'intermediate',
+          questions: [
+            {
+              id: 'qd1',
+              question: 'Which molecule serves as the terminal electron acceptor in aerobic oxidative phosphorylation?',
+              options: ['NAD+', 'Molecular Oxygen (O2)', 'Pyruvate', 'Carbon Dioxide'],
+              correctIndex: 1,
+              explanation: 'Oxygen accepts electrons at Complex IV and combines with protons to form H2O.'
+            },
+            {
+              id: 'qd2',
+              question: 'Where does glycolysis take place inside a eukaryotic cell?',
+              options: ['Mitochondrial matrix', 'Cytosol', 'Nucleolus', 'Intermembrane space'],
+              correctIndex: 1,
+              explanation: 'Glycolysis occurs in the cytosol and does not require oxygen.'
+            },
+            {
+              id: 'qd3',
+              question: 'True or False: ATP synthase is powered directly by the proton gradient across the inner mitochondrial membrane.',
+              options: ['True', 'False'],
+              correctIndex: 0,
+              explanation: 'True — chemiosmotic proton flux drives rotational catalysis in ATP synthase.'
+            }
+          ]
+        },
+        {
+          id: 'quiz_demo_2',
+          title: 'Asymptotic Complexity Sprint',
+          subject: 'Computer Science',
+          difficulty: 'intermediate',
+          questions: [
+            {
+              id: 'qc1',
+              question: 'What is the worst-case time complexity of Merge Sort on an array of n elements?',
+              options: ['O(n)', 'O(n log n)', 'O(n^2)', 'O(log n)'],
+              correctIndex: 1,
+              explanation: 'Merge Sort always divides arrays in half and merges in linear time: O(n log n).'
+            },
+            {
+              id: 'qc2',
+              question: 'Which condition causes unrandomized Quicksort to hit O(n^2) runtime?',
+              options: ['Repeatedly picking median pivots', 'Sorted input when picking the first/last element as pivot', 'Using extra memory', 'Small array size'],
+              correctIndex: 1,
+              explanation: 'Unbalanced partitions of size 0 and n-1 create n recursive levels of linear work.'
+            }
+          ]
+        }
+      ],
+      decks: [
+        {
+          id: 'deck_bio',
+          title: 'Cellular Bioenergetics',
+          subject: 'Biology',
+          cards: [
+            { id: 'c1', front: 'What is the net ATP and NADH yield of glycolysis per glucose?', back: '2 net ATP, 2 NADH, and 2 pyruvate molecules (in the cytosol).', tag: 'Glycolysis', mastered: true, intervalDays: 4 },
+            { id: 'c2', front: 'What drives ATP synthase rotation?', back: 'The proton-motive force (H+ electrochemical gradient across the inner mitochondrial membrane).', tag: 'Chemiosmosis', mastered: true, intervalDays: 3 },
+            { id: 'c3', front: 'Which enzyme is the primary pace-setter of glycolysis?', back: 'Phosphofructokinase-1 (PFK-1), inhibited by high ATP and citrate.', tag: 'Regulation', mastered: false, intervalDays: 1 }
+          ]
+        },
+        {
+          id: 'deck_la',
+          title: 'Linear Algebra Core',
+          subject: 'Linear Algebra',
+          cards: [
+            { id: 'c4', front: 'Define an eigenvector and eigenvalue of matrix A.', back: 'A nonzero vector v satisfying Av = λv; λ is the scalar scaling factor along v.', tag: 'Definition', mastered: true, intervalDays: 5 },
+            { id: 'c5', front: 'When is an n×n matrix A diagonalizable?', back: 'When A possesses n linearly independent eigenvectors (A = PDP⁻¹).', tag: 'Theorem', mastered: false, intervalDays: 1 }
+          ]
+        }
+      ],
+      activeDeckId: 'deck_bio',
+      tasks: [
+        { id: 'tk1', title: 'Review Oxidative Phosphorylation Cornell Notes', subject: 'Biology', dueLabel: 'Today', priority: 'high', durationMin: 30, bucket: 'today', done: true },
+        { id: 'tk2', title: 'Solve 5 Eigenvalue Diagonalization Problems', subject: 'Linear Algebra', dueLabel: 'Today', priority: 'high', durationMin: 45, bucket: 'today', done: false },
+        { id: 'tk3', title: 'Flashcard Sprint: Big-O & Recurrences', subject: 'Computer Science', dueLabel: 'Today', priority: 'medium', durationMin: 20, bucket: 'today', done: false },
+        { id: 'tk4', title: 'Annotate IS-LM Monetary Policy Brief', subject: 'Macroeconomics', dueLabel: 'Tomorrow', priority: 'medium', durationMin: 40, bucket: 'upcoming', done: false },
+        { id: 'tk5', title: 'Take Timed Bioenergetics Practice Quiz', subject: 'Biology', dueLabel: 'In 2 days', priority: 'low', durationMin: 25, bucket: 'upcoming', done: false }
+      ],
+      progress: {
+        streakDays: 12,
+        weeklyHours: [
+          { day: 'Mon', hours: 1.8 },
+          { day: 'Tue', hours: 2.4 },
+          { day: 'Wed', hours: 1.5 },
+          { day: 'Thu', hours: 2.9 },
+          { day: 'Fri', hours: 2.1 },
+          { day: 'Sat', hours: 3.2 },
+          { day: 'Sun', hours: 1.9 }
+        ],
+        subjectMastery: {
+          Biology: 88,
+          'Linear Algebra': 81,
+          'Computer Science': 90,
+          Macroeconomics: 72,
+          Physics: 79
+        },
+        quizHistory: [
+          { title: 'Asymptotic Algorithms Check', subject: 'Computer Science', scorePct: 90, date: '2 days ago' },
+          { title: 'Glycolysis & Krebs Cycle', subject: 'Biology', scorePct: 86, date: 'Yesterday' },
+          { title: 'IS-LM Baseline Quiz', subject: 'Macroeconomics', scorePct: 72, date: 'Today' }
+        ],
+        recentActivity: [
+          { label: 'Completed Bioenergetics Cornell Notes', time: 'Today' },
+          { label: 'Scored 72% on IS-LM Baseline Quiz', time: 'Today' },
+          { label: 'Mastered 8 Flashcards in Computer Science', time: 'Yesterday' }
+        ]
+      }
+    };
+  }
+};
+```
+
+#### `public/js/pdfEngine.js`
+```javascript
+window.AthenaPdfEngine = (function () {
+  let pdfjsPromise = null;
+
+  async function ensurePdfJs() {
+    if (window.pdfjsLib) return window.pdfjsLib;
+    if (!pdfjsPromise) {
+      pdfjsPromise = import('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.8.69/build/pdf.min.mjs')
+        .then((lib) => {
+          lib.GlobalWorkerOptions.workerSrc =
+            'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.8.69/build/pdf.worker.min.mjs';
+          window.pdfjsLib = lib;
+          return lib;
+        })
+        .catch(() => null);
+    }
+    return pdfjsPromise;
+  }
+
+  function chunkTextIntoPages(text, charsPerPage = 1600) {
+    const clean = String(text || '').replace(/\r\n/g, '\n').trim();
+    if (!clean) return [{ page: 1, text: 'No readable text extracted from file.' }];
+    const pages = [];
+    for (let i = 0; i < clean.length; i += charsPerPage) {
+      pages.push({ page: pages.length + 1, text: clean.slice(i, i + charsPerPage) });
+    }
+    return pages;
+  }
+
+  function extractAsciiFallback(arrayBuffer) {
+    const bytes = new Uint8Array(arrayBuffer);
+    const decoded = new TextDecoder('latin1').decode(bytes);
+    const matches = decoded.match(/\(([^()\\]{4,120})\)/g) || [];
+    const cleaned = matches
+      .map((m) => m.slice(1, -1).replace(/[^\x20-\x7E]/g, ' '))
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return cleaned.length > 40
+      ? chunkTextIntoPages(cleaned)
+      : [{ page: 1, text: 'PDF uploaded in offline parser mode. For scanned/compressed PDFs, connect PDF.js CDN or upload a .txt/.md export.' }];
+  }
+
+  async function parseFile(file) {
+    const name = file.name || 'Study_Document';
+    const ext = name.split('.').pop().toLowerCase();
+
+    if (ext === 'txt' || ext === 'md') {
+      const text = await file.text();
+      return {
+        id: `pdf_${Date.now()}`,
+        title: name,
+        subject: 'Uploaded Study Material',
+        pages: chunkTextIntoPages(text)
+      };
+    }
+
+    const buffer = await file.arrayBuffer();
+    const pdfjs = await ensurePdfJs();
+    if (pdfjs) {
+      try {
+        const doc = await pdfjs.getDocument({ data: buffer }).promise;
+        const pages = [];
+        const maxPages = Math.min(doc.numPages, 25);
+        for (let p = 1; p <= maxPages; p++) {
+          const page = await doc.getPage(p);
+          const content = await page.getTextContent();
+          const strings = content.items.map((item) => item.str || '');
+          pages.push({
+            page: p,
+            text: strings.join(' ').replace(/\s+/g, ' ').trim() || `[Page ${p} contains non-text graphics]`
+          });
+        }
+        return {
+          id: `pdf_${Date.now()}`,
+          title: name,
+          subject: 'Uploaded PDF',
+          pages
+        };
+      } catch {
+        return {
+          id: `pdf_${Date.now()}`,
+          title: name,
+          subject: 'Uploaded PDF',
+          pages: extractAsciiFallback(buffer)
+        };
+      }
+    }
+
+    return {
+      id: `pdf_${Date.now()}`,
+      title: name,
+      subject: 'Uploaded PDF',
+      pages: extractAsciiFallback(buffer)
+    };
+  }
+
+  return { parseFile };
+})();
+```
+
+#### `public/js/apiClient.js`
+```javascript
+window.AthenaApi = (function () {
+  const DEFAULT_CATALOG = {
+    routingPolicy: {
+      pdf_qa: ['anthropic', 'gemini', 'openai', 'ollama', 'demo'],
+      notes: ['anthropic', 'gemini', 'openai', 'ollama', 'demo'],
+      tutor: ['gemini', 'openai', 'anthropic', 'ollama', 'demo'],
+      search: ['gemini', 'openai', 'anthropic', 'ollama', 'demo'],
+      quiz: ['openai', 'gemini', 'anthropic', 'ollama', 'demo'],
+      flashcards: ['openai', 'gemini', 'anthropic', 'ollama', 'demo'],
+      study_plan: ['openai', 'anthropic', 'gemini', 'ollama', 'demo'],
+      insights: ['gemini', 'anthropic', 'openai', 'ollama', 'demo']
+    },
+    providers: [
+      { id: 'demo', displayName: 'Athena Demo Engine', model: 'athena-edu-sandbox-v1', configured: true, specialty: 'Built-in academic engine', latencyTier: 'Instant', privacyMode: 'Local sandbox' },
+      { id: 'gemini', displayName: 'Google Gemini', model: 'gemini-4-hydrogen', configured: false, specialty: 'Fast multimodal reasoning & tutoring', latencyTier: 'Fast', privacyMode: 'Server environment key required' },
+      { id: 'openai', displayName: 'OpenAI', model: 'gpt-6.2-sol', configured: false, specialty: 'Structured quizzes & quantitative rigor', latencyTier: 'Balanced', privacyMode: 'Server environment key required' },
+      { id: 'anthropic', displayName: 'Anthropic Claude', model: 'claude-sonnet-5-6', configured: false, specialty: 'Long-PDF synthesis & Cornell notes', latencyTier: 'Balanced', privacyMode: 'Server environment key required' },
+      { id: 'ollama', displayName: 'Local LLM (Ollama)', model: 'llama3.3', configured: false, specialty: 'Air-gapped campus/local hardware', latencyTier: 'Local', privacyMode: 'Local server URL required' }
+    ]
+  };
+
+  let gatewayOnline = false;
+
+  async function fetchProviders() {
+    try {
+      const res = await fetch('/api/providers', { cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
+      const catalog = await res.json();
+      gatewayOnline = true;
+      return { online: true, catalog };
+    } catch {
+      gatewayOnline = false;
+      return { online: false, catalog: DEFAULT_CATALOG };
+    }
+  }
+
+  async function checkHealth() {
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
+      gatewayOnline = true;
+      return await res.json();
+    } catch {
+      gatewayOnline = false;
+      return { ok: false, offlineSandbox: true };
+    }
+  }
+
+  async function generate({ task, mode, provider, payload }) {
+    try {
+      const res = await fetch('/api/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task, mode, provider, payload })
+      });
+      if (!res.ok) throw new Error('Gateway unavailable');
+      gatewayOnline = true;
+      return await res.json();
+    } catch {
+      gatewayOnline = false;
+      const fallback = window.AthenaDemoEngine
+        ? window.AthenaDemoEngine.runTask(task, payload)
+        : { text: 'Demo sandbox active. Start Node server (`npm start`) for full backend orchestration.' };
+      return {
+        data: fallback,
+        meta: {
+          mode,
+          activeProvider: 'demo',
+          providerName: 'Athena Demo Sandbox',
+          model: 'offline-sandbox',
+          latencyMs: 12,
+          fallbackUsed: true
+        }
+      };
+    }
+  }
+
+  function isGatewayOnline() {
+    return gatewayOnline;
+  }
+
+  return { fetchProviders, checkHealth, generate, isGatewayOnline };
+})();
+```
+
+#### `public/js/app.js`
+```javascript
+(function () {
+  'use strict';
+
+  const STORAGE_KEY = 'athena_ai_workspace_v1';
+
+  const VIEW_META = {
+    dashboard: { title: 'Student Dashboard', subtitle: 'Anonymous Demo Session · STEM Honors Track' },
+    tutor: { title: 'AI Tutor', subtitle: 'Interactive Socratic, Step-by-Step & Exam Coaching' },
+    search: { title: 'AI Academic Search', subtitle: 'Structured synthesis with concepts & academic citations' },
+    notes: { title: 'Notes Generator', subtitle: 'Cornell notes, structured outlines & Markdown export' },
+    pdf: { title: 'PDF Study Studio', subtitle: 'Upload documents, search pages & ask grounded questions' },
+    quiz: { title: 'Quiz Generator', subtitle: 'Adaptive practice tests synced to your mastery tracker' },
+    flashcards: { title: 'Spaced Repetition Flashcards', subtitle: 'Active recall decks with SM-2 confidence intervals' },
+    planner: { title: 'Study Planner & Focus Timer', subtitle: 'Pomodoro focus blocks + AI exam scheduling' },
+    progress: { title: 'Progress Tracker', subtitle: 'Live analytics across quizzes, cards & study hours' },
+    providers: { title: 'AI Engine & Routing', subtitle: 'Automatic & manual provider control via secure server APIs' }
+  };
+
+  let state = loadState();
+  let catalog = null;
+  let activeView = 'dashboard';
+  let activePdfTab = 'qa';
+  let pdfQaHistory = [];
+  let activeQuizSession = null;
+  let flashcardState = { index: 0, flipped: false };
+  let plannerFilter = 'all';
+  let timerState = { durationSec: 25 * 60, remainingSec: 25 * 60, running: false, intervalId: null, isFocus: true };
+
+  function loadState() {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch { /* ignore storage errors */ }
+    return window.AthenaDemoData.createInitialState();
+  }
+
+  function saveState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch { /* ignore quota errors */ }
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function renderMarkdown(md) {
+    const safe = escapeHtml(md || '');
+    const lines = safe.split('\n');
+    let html = '';
+    let inList = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      const formatted = line
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*(.+?)\*/g, '<em>$1</em>')
+        .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+      if (/^###\s+/.test(line)) {
+        if (inList) { html += '</ul>'; inList = false; }
+        html += `<h3>${formatted.replace(/^###\s+/, '')}</h3>`;
+      } else if (/^##\s+/.test(line)) {
+        if (inList) { html += '</ul>'; inList = false; }
+        html += `<h4>${formatted.replace(/^##\s+/, '')}</h4>`;
+      } else if (/^&gt;\s+/.test(line)) {
+        if (inList) { html += '</ul>'; inList = false; }
+        html += `<blockquote>${formatted.replace(/^&gt;\s+/, '')}</blockquote>`;
+      } else if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        html += `<li>${formatted.replace(/^([-*]|\d+\.)\s+/, '')}</li>`;
+      } else if (!line) {
+        if (inList) { html += '</ul>'; inList = false; }
+      } else {
+        if (inList) { html += '</ul>'; inList = false; }
+        html += `<p>${formatted}</p>`;
+      }
+    }
+    if (inList) html += '</ul>';
+    return `<div class="rich-prose">${html}</div>`;
+  }
+
+  function toast(message) {
+    const region = document.getElementById('toast-region');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = message;
+    region.appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  function logActivity(label) {
+    state.progress.recentActivity.unshift({ label, time: 'Just now' });
+    state.progress.recentActivity = state.progress.recentActivity.slice(0, 12);
+    saveState();
+  }
+
+  function formatProviderBadge(meta) {
+    if (!meta) return 'AI Gateway';
+    const prefix = meta.mode === 'auto' ? 'Auto' : 'Manual';
+    return `${prefix} · ${meta.providerName || meta.activeProvider} (${meta.latencyMs || 0}ms)`;
+  }
+
+  // Navigation
+  function navigateTo(view) {
+    if (!VIEW_META[view]) return;
+    activeView = view;
+
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.view === view);
+    });
+    document.querySelectorAll('.view-section').forEach((sec) => {
+      sec.classList.toggle('active', sec.id === `view-${view}`);
+    });
+
+    document.getElementById('page-title').textContent = VIEW_META[view].title;
+    document.getElementById('page-subtitle').textContent = VIEW_META[view].subtitle;
+    closeMobileSidebar();
+
+    const renderers = {
+      dashboard: renderDashboard,
+      tutor: renderTutor,
+      search: renderSearch,
+      notes: renderNotes,
+      pdf: renderPdf,
+      quiz: renderQuiz,
+      flashcards: renderFlashcards,
+      planner: renderPlanner,
+      progress: renderProgress,
+      providers: renderProviders
+    };
+    renderers[view]?.();
+  }
+
+  function closeMobileSidebar() {
+    document.getElementById('sidebar').classList.remove('open');
+    document.getElementById('sidebar-backdrop').classList.remove('open');
+  }
+
+  // Provider UI Sync
+  function updateProviderPill() {
+    const label = document.getElementById('provider-pill-label');
+    if (state.aiConfig.mode === 'auto') {
+      label.textContent = 'AI: Auto Router';
+    } else {
+      const p = catalog?.providers?.find((x) => x.id === state.aiConfig.manualProvider);
+      label.textContent = `AI: ${p ? p.displayName : state.aiConfig.manualProvider}`;
+    }
+
+    document.querySelectorAll('#popover-mode-switch button, #providers-mode-switch button').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mode === state.aiConfig.mode);
+    });
+
+    const popList = document.getElementById('popover-provider-list');
+    if (catalog?.providers) {
+      popList.innerHTML = catalog.providers.map((p) => {
+        const isActive = state.aiConfig.mode === 'manual' && state.aiConfig.manualProvider === p.id;
+        return `
+          <button type="button" class="popover-provider-item ${isActive ? 'active' : ''}" data-select-provider="${escapeHtml(p.id)}">
+            <div>
+              <strong>${escapeHtml(p.displayName)}</strong>
+              <div class="muted" style="font-size:0.74rem">${escapeHtml(p.model)}</div>
+            </div>
+            <span class="${p.configured ? 'status-pill-ok' : 'status-pill-off'}">${p.configured ? 'Ready' : 'Key Unset'}</span>
+          </button>`;
+      }).join('');
+    }
+  }
+
+  function setAiMode(mode, providerId) {
+    state.aiConfig.mode = mode;
+    if (providerId) state.aiConfig.manualProvider = providerId;
+    saveState();
+    updateProviderPill();
+    if (activeView === 'providers') renderProviders();
+    toast(mode === 'auto' ? 'Switched to Automatic Smart AI Routing' : `Manual provider set: ${state.aiConfig.manualProvider}`);
+  }
+
+  // 1. DASHBOARD
+  function renderDashboard() {
+    const quizzes = state.progress.quizHistory;
+    const avgQuiz = quizzes.length
+      ? Math.round(quizzes.reduce((s, q) => s + q.scorePct, 0) / quizzes.length)
+      : 0;
+    const allCards = state.decks.flatMap((d) => d.cards);
+    const masteredCount = allCards.filter((c) => c.mastered).length;
+    const doneTasks = state.tasks.filter((t) => t.done).length;
+
+    document.getElementById('dash-streak').textContent = `${state.progress.streakDays} Days`;
+    document.getElementById('dash-quiz-avg').textContent = `${avgQuiz}%`;
+    document.getElementById('dash-cards-mastered').textContent = `${masteredCount} / ${allCards.length}`;
+    document.getElementById('dash-tasks-done').textContent = `${doneTasks} / ${state.tasks.length}`;
+
+    const tasksEl = document.getElementById('dash-tasks-list');
+    tasksEl.innerHTML = state.tasks.slice(0, 4).map((t) => `
+      <div class="task-row">
+        <div class="task-row-left">
+          <input type="checkbox" ${t.done ? 'checked' : ''} data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle ${escapeHtml(t.title)}" />
+          <div>
+            <div class="${t.done ? 'task-done-text' : ''}" style="font-weight:600;font-size:0.88rem">${escapeHtml(t.title)}</div>
+            <div class="muted" style="font-size:0.75rem">${escapeHtml(t.subject)} · ${escapeHtml(t.dueLabel)} · ${t.durationMin}m</div>
+          </div>
+        </div>
+        <span class="priority-badge priority-${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span>
+      </div>
+    `).join('');
+
+    const contEl = document.getElementById('dash-continue-list');
+    const activePdf = state.pdfs.find((p) => p.id === state.activePdfId) || state.pdfs[0];
+    const activeDeck = state.decks.find((d) => d.id === state.activeDeckId) || state.decks[0];
+    const activeNote = state.notes.find((n) => n.id === state.activeNoteId) || state.notes[0];
+
+    contEl.innerHTML = `
+      <button type="button" class="continue-item" data-view-jump="pdf">
+        <div>
+          <strong>▣ ${escapeHtml(activePdf.title)}</strong>
+          <div class="muted" style="font-size:0.78rem">${activePdf.pages.length} pages · ${escapeHtml(activePdf.subject)}</div>
+        </div>
+        <span class="badge-soft">Resume PDF</span>
+      </button>
+      <button type="button" class="continue-item" data-view-jump="flashcards">
+        <div>
+          <strong>❐ ${escapeHtml(activeDeck.title)}</strong>
+          <div class="muted" style="font-size:0.78rem">${activeDeck.cards.length} cards · ${escapeHtml(activeDeck.subject)}</div>
+        </div>
+        <span class="badge-soft">Study Deck</span>
+      </button>
+      <button type="button" class="continue-item" data-view-jump="notes">
+        <div>
+          <strong>▤ ${escapeHtml(activeNote.title)}</strong>
+          <div class="muted" style="font-size:0.78rem">${escapeHtml(activeNote.format.toUpperCase())} · ${escapeHtml(activeNote.subject)}</div>
+        </div>
+        <span class="badge-soft">Open Notes</span>
+      </button>
+    `;
+  }
+
+  // 2. AI TUTOR
+  function renderTutor() {
+    document.getElementById('tutor-subject').value = state.tutor.subject;
+    document.querySelectorAll('#tutor-style-switch button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.style === state.tutor.style);
+    });
+
+    const stream = document.getElementById('tutor-messages');
+    stream.innerHTML = state.tutor.messages.map((msg) => {
+      if (msg.role === 'user') {
+        return `<div class="chat-msg user">${escapeHtml(msg.text)}</div>`;
+      }
+      const followUps = (msg.suggestedFollowUps || []).map((f) =>
+        `<button type="button" class="pill-btn" data-tutor-followup="${escapeHtml(f)}">${escapeHtml(f)}</button>`
+      ).join('');
+      return `
+        <div class="chat-msg assistant">
+          <div class="chat-meta">
+            <strong>Athena Tutor</strong>
+            <span class="badge-soft">${escapeHtml(msg.providerLabel || 'AI')}</span>
+          </div>
+          ${renderMarkdown(msg.text)}
+          <div class="chat-actions">
+            <button type="button" class="btn-outline btn-sm" data-save-tutor-note="${escapeHtml(msg.id)}">Save as Note</button>
+            ${followUps}
+          </div>
+        </div>
+      `;
+    }).join('');
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  async function sendTutorMessage(text) {
+    const clean = text.trim();
+    if (!clean) return;
+
+    state.tutor.messages.push({ id: `u_${Date.now()}`, role: 'user', text: clean });
+    renderTutor();
+
+    const btn = document.getElementById('tutor-send-btn');
+    btn.disabled = true;
+    btn.textContent = 'Thinking...';
+
+    const res = await window.AthenaApi.generate({
+      task: 'tutor',
+      mode: state.aiConfig.mode,
+      provider: state.aiConfig.manualProvider,
+      payload: {
+        message: clean,
+        subject: state.tutor.subject,
+        style: state.tutor.style,
+        history: state.tutor.messages.slice(-6).map((m) => ({ role: m.role, text: m.text }))
+      }
+    });
+
+    btn.disabled = false;
+    btn.textContent = 'Send to Tutor';
+
+    state.tutor.messages.push({
+      id: `a_${Date.now()}`,
+      role: 'assistant',
+      providerLabel: formatProviderBadge(res.meta),
+      text: res.data.text || 'Let’s work through this concept step by step.',
+      suggestedFollowUps: res.data.suggestedFollowUps || []
+    });
+    logActivity(`AI Tutor session in ${state.tutor.subject}`);
+    saveState();
+    renderTutor();
+  }
+
+  // 3. AI SEARCH
+  function renderSearch() {
+    document.getElementById('search-input').value = state.search.lastQuery || '';
+    document.querySelectorAll('#search-filters button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.filter === state.search.filter);
+    });
+
+    const histEl = document.getElementById('search-history-pills');
+    histEl.innerHTML = '<span class="muted" style="font-size:0.78rem">Recent:</span>' +
+      state.search.history.slice(0, 5).map((q) =>
+        `<button type="button" class="pill-btn" data-rerun-search="${escapeHtml(q)}">${escapeHtml(q)}</button>`
+      ).join('');
+
+    const container = document.getElementById('search-results-container');
+    if (!state.search.result) {
+      container.innerHTML = `
+        <div class="card" style="text-align:center;padding:34px">
+          <h3>Explore Academic Concepts Instantly</h3>
+          <p class="muted" style="margin:8px 0 16px">Get rigorous summaries, key concepts, and citations—or click a recent query above.</p>
+          <button type="button" class="btn-violet" id="search-sample-trigger">Search "${escapeHtml(state.search.lastQuery)}"</button>
+        </div>
+      `;
+      document.getElementById('search-sample-trigger')?.addEventListener('click', () => runAiSearch(state.search.lastQuery));
+      return;
+    }
+
+    const { data, meta } = state.search.result;
+    container.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>${escapeHtml(state.search.lastQuery)}</h3>
+            <span class="badge-soft">${escapeHtml(formatProviderBadge(meta))}</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn-outline btn-sm" id="search-save-note-btn">Save to Notes</button>
+            <button type="button" class="btn-violet btn-sm" id="search-make-quiz-btn">Quiz Me on This</button>
+          </div>
+        </div>
+        <p style="font-weight:600;color:var(--navy-900);margin-bottom:12px">${escapeHtml(data.summary)}</p>
+        ${renderMarkdown(data.explanation)}
+        <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
+          ${(data.keyConcepts || []).map((c) => `<span class="badge-soft">${escapeHtml(c)}</span>`).join('')}
+        </div>
+        <div class="divider"></div>
+        <h4>Academic References &amp; Context</h4>
+        <div class="citation-grid">
+          ${(data.citations || []).map((c) => `
+            <div class="citation-card">
+              <strong style="font-size:0.86rem">${escapeHtml(c.title)}</strong>
+              <div class="muted" style="font-size:0.75rem;margin-bottom:6px">${escapeHtml(c.source)}</div>
+              <p style="font-size:0.82rem">${escapeHtml(c.excerpt)}</p>
+            </div>
+          `).join('')}
+        </div>
+        <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <span class="muted" style="font-size:0.8rem">Explore next:</span>
+          ${(data.followUps || []).map((f) => `<button type="button" class="pill-btn" data-rerun-search="${escapeHtml(f)}">${escapeHtml(f)}</button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  async function runAiSearch(queryText) {
+    const q = (queryText ?? document.getElementById('search-input').value).trim();
+    if (!q) return;
+    state.search.lastQuery = q;
+    state.search.history = [q, ...state.search.history.filter((x) => x !== q)].slice(0, 6);
+
+    const container = document.getElementById('search-results-container');
+    container.innerHTML = '<div class="card"><p class="muted">Synthesizing academic explanation...</p></div>';
+
+    const res = await window.AthenaApi.generate({
+      task: 'search',
+      mode: state.aiConfig.mode,
+      provider: state.aiConfig.manualProvider,
+      payload: { query: q, filter: state.search.filter }
+    });
+
+    state.search.result = res;
+    logActivity(`AI Search: "${q}"`);
+    saveState();
+    renderSearch();
+  }
+
+  // 4. NOTES GENERATOR
+  function renderNotes() {
+    const listEl = document.getElementById('saved-notes-list');
+    listEl.innerHTML = state.notes.map((n) => `
+      <button type="button" class="saved-item-btn ${n.id === state.activeNoteId ? 'active' : ''}" data-select-note="${escapeHtml(n.id)}">
+        <strong>${escapeHtml(n.title)}</strong>
+        <span>${escapeHtml(n.subject)} · ${escapeHtml(n.format.toUpperCase())}</span>
+      </button>
+    `).join('');
+
+    const viewer = document.getElementById('notes-viewer-panel');
+    const note = state.notes.find((n) => n.id === state.activeNoteId) || state.notes[0];
+    if (!note) {
+      viewer.innerHTML = '<p class="muted">Generate a note to view it here.</p>';
+      return;
+    }
+
+    const bodyHtml = note.format === 'cornell' && note.cues?.length
+      ? `
+        <div class="cornell-grid">
+          ${note.cues.map((c) => `
+            <div class="cornell-row">
+              <div class="cornell-cue">${escapeHtml(c.cue)}</div>
+              <div class="cornell-note">${escapeHtml(c.note)}</div>
+            </div>
+          `).join('')}
+        </div>
+        <div class="cornell-summary">
+          <strong style="display:block;font-size:0.8rem;color:#c4b5fd;margin-bottom:4px">KEY SUMMARY</strong>
+          <p style="font-size:0.9rem">${escapeHtml(note.summary)}</p>
+        </div>
+      `
+      : `
+        <div style="margin-top:12px">
+          ${(note.sections || []).map((s) => `
+            <div style="margin-bottom:14px">
+              <h4 style="color:var(--navy-900);margin-bottom:6px">${escapeHtml(s.heading)}</h4>
+              <ul style="margin:0 0 0 18px">${(s.points || []).map((pt) => `<li>${escapeHtml(pt)}</li>`).join('')}</ul>
+            </div>
+          `).join('')}
+          <div class="cornell-summary">
+            <strong style="display:block;font-size:0.8rem;color:#c4b5fd;margin-bottom:4px">SYNTHESIS</strong>
+            <p style="font-size:0.9rem">${escapeHtml(note.summary)}</p>
+          </div>
+        </div>
+      `;
+
+    viewer.innerHTML = `
+      <div class="card-header" style="flex-wrap:wrap">
+        <div>
+          <h3>${escapeHtml(note.title)}</h3>
+          <span class="badge-soft">${escapeHtml(note.subject)} · ${escapeHtml(note.format.toUpperCase())}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn-outline btn-sm" id="export-note-md">Export .md</button>
+          <button type="button" class="btn-outline btn-sm" id="note-to-deck-btn">Make Flashcards</button>
+          <button type="button" class="btn-violet btn-sm" id="note-to-quiz-btn">Make Quiz</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    `;
+  }
+
+  // 5. PDF STUDY
+  function renderPdf() {
+    const doc = state.pdfs.find((p) => p.id === state.activePdfId) || state.pdfs[0];
+    state.activePdfId = doc.id;
+    if (state.activePdfPage > doc.pages.length) state.activePdfPage = 1;
+    if (state.activePdfPage < 1) state.activePdfPage = 1;
+
+    document.getElementById('pdf-doc-pills').innerHTML = state.pdfs.map((p) => `
+      <button type="button" class="filter-chip ${p.id === doc.id ? 'active' : ''}" data-select-pdf="${escapeHtml(p.id)}">
+        ▣ ${escapeHtml(p.title)}
+      </button>
+    `).join('');
+
+    document.getElementById('pdf-active-title').textContent = doc.title;
+    document.getElementById('pdf-page-indicator').textContent = `Page ${state.activePdfPage} of ${doc.pages.length}`;
+
+    const pageObj = doc.pages[state.activePdfPage - 1] || doc.pages[0];
+    const query = document.getElementById('pdf-keyword-search').value.trim();
+    let pageHtml = escapeHtml(pageObj.text);
+    if (query.length >= 2) {
+      const safeRegex = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+      pageHtml = pageHtml.replace(safeRegex, '<mark>$1</mark>');
+    }
+    document.getElementById('pdf-page-content').innerHTML = pageHtml;
+
+    document.querySelectorAll('#pdf-copilot-tabs button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.pdftab === activePdfTab);
+    });
+
+    const bodyEl = document.getElementById('pdf-copilot-body');
+    if (!pdfQaHistory.length) {
+      bodyEl.innerHTML = `
+        <div class="citation-card">
+          <strong>Document Ready (${doc.pages.length} page${doc.pages.length > 1 ? 's' : ''})</strong>
+          <p class="muted" style="margin-top:4px">Ask any question below, or click <em>Summarize</em>, <em>Key Terms</em>, or <em>Make Quiz</em> above to synthesize straight from this document.</p>
+        </div>
+      `;
+    } else {
+      bodyEl.innerHTML = pdfQaHistory.map((item) => `
+        <div class="citation-card">
+          <div class="chat-meta">
+            <strong>${escapeHtml(item.prompt)}</strong>
+            <span class="badge-soft">${escapeHtml(item.metaLabel)}</span>
+          </div>
+          ${renderMarkdown(item.answer)}
+        </div>
+      `).join('');
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }
+
+  async function runPdfCopilot(mode, questionText) {
+    const doc = state.pdfs.find((p) => p.id === state.activePdfId) || state.pdfs[0];
+    const labelMap = {
+      qa: questionText,
+      summary: 'Executive Document Summary',
+      terms: 'Extracted Key Terms'
+    };
+
+    if (mode === 'quiz') {
+      const combined = doc.pages.map((p) => p.text).join('\n');
+      navigateTo('quiz');
+      await generateNewQuiz({
+        topic: doc.title.replace(/\.(pdf|txt|md)$/i, ''),
+        subject: doc.subject || 'General Studies',
+        difficulty: 'intermediate',
+        count: 5,
+        questionType: 'mixed',
+        sourceText: combined
+      });
+      return;
+    }
+
+    const res = await window.AthenaApi.generate({
+      task: 'pdf_qa',
+      mode: state.aiConfig.mode,
+      provider: state.aiConfig.manualProvider,
+      payload: {
+        mode,
+        docTitle: doc.title,
+        question: questionText,
+        pages: doc.pages
+      }
+    });
+
+    pdfQaHistory.push({
+      prompt: labelMap[mode] || 'Document Query',
+      answer: res.data.answer || 'No grounded answer returned.',
+      metaLabel: formatProviderBadge(res.meta)
+    });
+    logActivity(`PDF Study query on ${doc.title}`);
+    renderPdf();
+  }
+
+  // 6. QUIZ GENERATOR
+  function renderQuiz() {
+    document.getElementById('preset-quizzes-row').innerHTML =
+      '<span class="muted" style="font-size:0.8rem">Ready Practice Sets:</span>' +
+      state.quizzes.map((q) =>
+        `<button type="button" class="pill-btn" data-start-quiz="${escapeHtml(q.id)}">${escapeHtml(q.title)} (${q.questions.length} Qs)</button>`
+      ).join('');
+
+    const arena = document.getElementById('quiz-arena');
+    if (!activeQuizSession) {
+      activeQuizSession = createQuizSession(state.quizzes[0]);
+    }
+
+    const { quiz, currentIndex, answers, submittedCurrent, finished } = activeQuizSession;
+    if (finished) {
+      const correctCount = quiz.questions.reduce((acc, q, idx) => acc + (answers[idx] === q.correctIndex ? 1 : 0), 0);
+      const pct = Math.round((correctCount / quiz.questions.length) * 100);
+      arena.innerHTML = `
+        <div style="text-align:center;padding:12px 0">
+          <span class="badge-soft">${escapeHtml(quiz.subject)} · Completed</span>
+          <h2 style="font-size:2rem;margin:10px 0">${pct}% (${correctCount} / ${quiz.questions.length})</h2>
+          <p class="muted" style="margin-bottom:18px">${pct >= 80 ? 'Excellent mastery! Your Progress Tracker has been updated.' : 'Good diagnostic run! Review explanations below and retry.'}</p>
+          <button type="button" class="btn-violet" id="retry-quiz-btn">Retake Quiz</button>
+        </div>
+        <div class="divider"></div>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          ${quiz.questions.map((q, i) => {
+            const isCorrect = answers[i] === q.correctIndex;
+            return `
+              <div class="citation-card">
+                <strong>Q${i + 1}. ${escapeHtml(q.question)}</strong>
+                <div style="margin:6px 0;font-size:0.84rem;color:${isCorrect ? '#065f46' : '#991b1b'}">
+                  Your answer: ${escapeHtml(q.options[answers[i]] ?? 'Skipped')} · Correct: ${escapeHtml(q.options[q.correctIndex])}
+                </div>
+                <p class="muted" style="font-size:0.82rem">${escapeHtml(q.explanation)}</p>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+      return;
+    }
+
+    const q = quiz.questions[currentIndex];
+    const selectedIdx = answers[currentIndex];
+    const pctDone = Math.round(((currentIndex + (submittedCurrent ? 1 : 0)) / quiz.questions.length) * 100);
+
+    arena.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3>${escapeHtml(quiz.title)}</h3>
+          <span class="muted">Question ${currentIndex + 1} of ${quiz.questions.length} · ${escapeHtml(quiz.difficulty)}</span>
+        </div>
+        <span class="badge-soft">${escapeHtml(quiz.subject)}</span>
+      </div>
+      <div class="quiz-progress-track"><div class="quiz-progress-fill" style="width:${pctDone}%"></div></div>
+      <h4 style="font-size:1.05rem;line-height:1.45">${escapeHtml(q.question)}</h4>
+      <div class="quiz-options-list">
+        ${q.options.map((opt, idx) => {
+          let cls = '';
+          if (submittedCurrent) {
+            if (idx === q.correctIndex) cls = 'correct';
+            else if (idx === selectedIdx) cls = 'wrong';
+          } else if (idx === selectedIdx) {
+            cls = 'selected';
+          }
+          return `
+            <button type="button" class="quiz-option-btn ${cls}" data-quiz-option="${idx}" ${submittedCurrent ? 'disabled' : ''}>
+              <span class="badge-soft">${String.fromCharCode(65 + idx)}</span>
+              <span>${escapeHtml(opt)}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      ${submittedCurrent ? `
+        <div class="quiz-feedback-box">
+          <strong>${selectedIdx === q.correctIndex ? '✓ Correct!' : '✕ Not quite'}</strong>
+          <p class="muted" style="margin-top:4px">${escapeHtml(q.explanation)}</p>
+        </div>
+      ` : ''}
+      <div style="display:flex;justify-content:flex-end;gap:10px">
+        ${!submittedCurrent
+          ? `<button type="button" class="btn-violet" id="quiz-check-btn" ${selectedIdx === undefined ? 'disabled' : ''}>Check Answer</button>`
+          : `<button type="button" class="btn-violet" id="quiz-next-btn">${currentIndex + 1 < quiz.questions.length ? 'Next Question →' : 'Finish & Record Score'}</button>`
+        }
+      </div>
+    `;
+  }
+
+  function createQuizSession(quiz) {
+    return { quiz, currentIndex: 0, answers: {}, submittedCurrent: false, finished: false };
+  }
+
+  async function generateNewQuiz(payload) {
+    const arena = document.getElementById('quiz-arena');
+    arena.innerHTML = '<p class="muted">Generating adaptive quiz questions...</p>';
+
+    const res = await window.AthenaApi.generate({
+      task: 'quiz',
+      mode: state.aiConfig.mode,
+      provider: state.aiConfig.manualProvider,
+      payload
+    });
+
+    const newQuiz = {
+      id: `quiz_${Date.now()}`,
+      title: res.data.title || payload.topic,
+      subject: res.data.subject || payload.subject,
+      difficulty: res.data.difficulty || payload.difficulty,
+      questions: res.data.questions || []
+    };
+
+    state.quizzes.unshift(newQuiz);
+    activeQuizSession = createQuizSession(newQuiz);
+    logActivity(`Generated Quiz: ${newQuiz.title}`);
+    saveState();
+    renderQuiz();
+    toast(`Quiz ready via ${res.meta.providerName}`);
+  }
+
+  // 7. FLASHCARDS
+  function renderFlashcards() {
+    const deck = state.decks.find((d) => d.id === state.activeDeckId) || state.decks[0];
+    state.activeDeckId = deck.id;
+
+    document.getElementById('flashcard-decks-list').innerHTML = state.decks.map((d) => {
+      const mastered = d.cards.filter((c) => c.mastered).length;
+      return `
+        <button type="button" class="saved-item-btn ${d.id === deck.id ? 'active' : ''}" data-select-deck="${escapeHtml(d.id)}">
+          <strong>${escapeHtml(d.title)}</strong>
+          <span>${escapeHtml(d.subject)} · ${mastered}/${d.cards.length} mastered</span>
+        </button>
+      `;
+    }).join('');
+
+    const arena = document.getElementById('flashcards-arena');
+    if (!deck.cards.length) {
+      arena.innerHTML = '<p class="muted">No cards in this deck yet. Add one on the left!</p>';
+      return;
+    }
+
+    if (flashcardState.index >= deck.cards.length) flashcardState.index = 0;
+    const card = deck.cards[flashcardState.index];
+    const masteredCount = deck.cards.filter((c) => c.mastered).length;
+
+    arena.innerHTML = `
+      <div class="card-header">
+        <div>
+          <h3>${escapeHtml(deck.title)}</h3>
+          <span class="muted">Card ${flashcardState.index + 1} of ${deck.cards.length} · ${masteredCount} mastered</span>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn-outline btn-sm" id="fc-shuffle-btn">Shuffle</button>
+          <button type="button" class="btn-outline btn-sm" id="fc-flip-btn">Flip Card</button>
+        </div>
+      </div>
+
+      <div class="flashcard-stage">
+        <div id="active-flashcard-3d" class="flashcard-3d ${flashcardState.flipped ? 'flipped' : ''}" tabindex="0" role="button" aria-label="Flip flashcard">
+          <div class="flashcard-face flashcard-front">
+            <span class="badge-soft">${escapeHtml(card.tag || 'Prompt')} · Click to Reveal</span>
+            <h3 style="font-size:1.3rem;max-width:560px">${escapeHtml(card.front)}</h3>
+          </div>
+          <div class="flashcard-face flashcard-back">
+            <span class="badge-soft">Answer · Interval ${card.intervalDays || 1}d</span>
+            <p style="font-size:1.08rem;max-width:560px;font-weight:600">${escapeHtml(card.back)}</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="sm2-rating-row">
+        <button type="button" class="rate-btn again" data-rate-card="again">Again (Reset)</button>
+        <button type="button" class="rate-btn hard" data-rate-card="hard">Hard (1d)</button>
+        <button type="button" class="rate-btn good" data-rate-card="good">Good (3d)</button>
+        <button type="button" class="rate-btn easy" data-rate-card="easy">Easy (7d)</button>
+      </div>
+    `;
+  }
+
+  // 8. STUDY PLANNER & TIMER
+  function formatTimer(sec) {
+    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+    const s = String(sec % 60).padStart(2, '0');
+    return `${m}:${s}`;
+  }
+
+  function syncTimerDisplays() {
+    const txt = formatTimer(timerState.remainingSec);
+    document.getElementById('topbar-timer-display').textContent = txt;
+    const pDisp = document.getElementById('planner-timer-display');
+    if (pDisp) pDisp.textContent = txt;
+    const startBtn = document.getElementById('timer-start-btn');
+    if (startBtn) startBtn.textContent = timerState.running ? 'Pause' : 'Start';
+  }
+
+  function logStudyMinutes(mins) {
+    const hoursAdded = Number((mins / 60).toFixed(2));
+    const todayIdx = state.progress.weeklyHours.length - 1;
+    state.progress.weeklyHours[todayIdx].hours = Number((state.progress.weeklyHours[todayIdx].hours + hoursAdded).toFixed(1));
+    logActivity(`Logged ${mins}m focused study block`);
+    saveState();
+    toast(`+${mins}m added to your Weekly Study Tracker`);
+    if (activeView === 'progress') renderProgress();
+  }
+
+  function renderPlanner() {
+    syncTimerDisplays();
+    document.querySelectorAll('#planner-filters button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.pfilter === plannerFilter);
+    });
+
+    const filtered = state.tasks.filter((t) => {
+      if (plannerFilter === 'today') return t.bucket === 'today' && !t.done;
+      if (plannerFilter === 'upcoming') return t.bucket === 'upcoming' && !t.done;
+      if (plannerFilter === 'done') return t.done;
+      return true;
+    });
+
+    const listEl = document.getElementById('planner-tasks-list');
+    if (!filtered.length) {
+      listEl.innerHTML = '<p class="muted">No tasks in this filter. Add a task or build an AI schedule above.</p>';
+      return;
+    }
+
+    listEl.innerHTML = filtered.map((t) => `
+      <div class="task-row">
+        <div class="task-row-left">
+          <input type="checkbox" ${t.done ? 'checked' : ''} data-toggle-task="${escapeHtml(t.id)}" />
+          <div>
+            <div class="${t.done ? 'task-done-text' : ''}" style="font-weight:700">${escapeHtml(t.title)}</div>
+            <div class="muted" style="font-size:0.78rem">${escapeHtml(t.subject)} · ${escapeHtml(t.dueLabel)} · ${t.durationMin}m</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="priority-badge priority-${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span>
+          <button type="button" class="btn-outline btn-sm" data-delete-task="${escapeHtml(t.id)}" aria-label="Delete task">&times;</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // 9. PROGRESS TRACKER
+  function renderProgress() {
+    const totalHours = state.progress.weeklyHours.reduce((s, d) => s + d.hours, 0).toFixed(1);
+    const quizzes = state.progress.quizHistory;
+    const avgScore = quizzes.length ? Math.round(quizzes.reduce((s, q) => s + q.scorePct, 0) / quizzes.length) : 0;
+    const allCards = state.decks.flatMap((d) => d.cards);
+    const masteredCards = allCards.filter((c) => c.mastered).length;
+
+    document.getElementById('progress-kpis').innerHTML = `
+      <div class="kpi-card"><span>Weekly Study Hours</span><strong>${totalHours} hrs</strong></div>
+      <div class="kpi-card"><span>Quiz Mastery Avg</span><strong>${avgScore}%</strong></div>
+      <div class="kpi-card"><span>Flashcards Mastered</span><strong>${masteredCards} / ${allCards.length}</strong></div>
+      <div class="kpi-card"><span>Active Streak</span><strong>${state.progress.streakDays} Days</strong></div>
+    `;
+
+    // SVG Bar Chart
+    const maxH = Math.max(...state.progress.weeklyHours.map((d) => d.hours), 3.5);
+    const barSvg = state.progress.weeklyHours.map((d, i) => {
+      const hPct = Math.round((d.hours / maxH) * 140);
+      const x = 22 + i * 62;
+      const y = 165 - hPct;
+      return `
+        <g>
+          <rect x="${x}" y="${y}" width="34" height="${hPct}" rx="8" fill="url(#athenaBarGrad)">
+            <title>${d.day}: ${d.hours}h</title>
+          </rect>
+          <text x="${x + 17}" y="${y - 6}" text-anchor="middle" font-size="11" font-weight="700" fill="#0B132B">${d.hours}h</text>
+          <text x="${x + 17}" y="186" text-anchor="middle" font-size="12" fill="#64748B">${d.day}</text>
+        </g>
+      `;
+    }).join('');
+
+    document.getElementById('weekly-hours-chart').innerHTML = `
+      <svg viewBox="0 0 465 200" width="100%" height="200" role="img" aria-label="Weekly Study Hours Chart">
+        <defs>
+          <linearGradient id="athenaBarGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#7C3AED"/>
+            <stop offset="100%" stop-color="#142147"/>
+          </linearGradient>
+        </defs>
+        <line x1="12" y1="165" x2="452" y2="165" stroke="#E2E8F0" stroke-width="1.5"/>
+        ${barSvg}
+      </svg>
+    `;
+
+    document.getElementById('subject-mastery-bars').innerHTML = Object.entries(state.progress.subjectMastery).map(([sub, val]) => `
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:0.86rem;font-weight:700">
+          <span>${escapeHtml(sub)}</span>
+          <span>${val}%</span>
+        </div>
+        <div class="mastery-bar-track"><div class="mastery-bar-fill" style="width:${val}%"></div></div>
+      </div>
+    `).join('');
+
+    document.getElementById('progress-activity-log').innerHTML = state.progress.recentActivity.map((a) => `
+      <div class="activity-item">
+        <span>${escapeHtml(a.label)}</span>
+        <span class="muted">${escapeHtml(a.time)}</span>
+      </div>
+    `).join('');
+
+    if (!document.getElementById('progress-insights-box').innerHTML.trim()) {
+      loadProgressInsights();
+    }
+  }
+
+  async function loadProgressInsights() {
+    const box = document.getElementById('progress-insights-box');
+    box.innerHTML = '<p class="muted">Analyzing your study cadence and mastery signals...</p>';
+
+    const entries = Object.entries(state.progress.subjectMastery).sort((a, b) => a[1] - b[1]);
+    const quizzes = state.progress.quizHistory;
+    const avgScore = quizzes.length ? Math.round(quizzes.reduce((s, q) => s + q.scorePct, 0) / quizzes.length) : 80;
+
+    const res = await window.AthenaApi.generate({
+      task: 'insights',
+      mode: state.aiConfig.mode,
+      provider: state.aiConfig.manualProvider,
+      payload: {
+        avgScore,
+        weakestSubject: entries[0]?.[0] || 'Macroeconomics',
+        streakDays: state.progress.streakDays
+      }
+    });
+
+    const d = res.data;
+    box.innerHTML = `
+      <span class="badge-soft">${escapeHtml(formatProviderBadge(res.meta))}</span>
+      <h4 style="margin:10px 0 8px">${escapeHtml(d.headline)}</h4>
+      <p style="font-size:0.84rem;font-weight:700;color:var(--navy-900)">Strengths</p>
+      <ul style="margin:4px 0 10px 18px;font-size:0.86rem">${(d.strengths || []).map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul>
+      <p style="font-size:0.84rem;font-weight:700;color:var(--navy-900)">High-Leverage Focus</p>
+      <ul style="margin:4px 0 0 18px;font-size:0.86rem">${(d.recommendations || d.focusAreas || []).map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ul>
+    `;
+  }
+
+  // 10. AI ENGINE & PROVIDERS
+  async function renderProviders() {
+    const [{ online, catalog: freshCatalog }, health] = await Promise.all([
+      window.AthenaApi.fetchProviders(),
+      window.AthenaApi.checkHealth()
+    ]);
+    catalog = freshCatalog;
+    updateProviderPill();
+
+    const healthBadge = document.getElementById('gateway-health-badge');
+    healthBadge.textContent = online && health.ok
+      ? '● Express Server Gateway Active'
+      : '● Static Demo Sandbox Mode';
+
+    document.getElementById('providers-cards-grid').innerHTML = catalog.providers.map((p) => {
+      const selected = state.aiConfig.mode === 'manual' && state.aiConfig.manualProvider === p.id;
+      return `
+        <div class="provider-card ${selected ? 'selected' : ''}">
+          <div class="provider-card-top">
+            <strong>${escapeHtml(p.displayName)}</strong>
+            <span class="${p.configured ? 'status-pill-ok' : 'status-pill-off'}">${p.configured ? 'Configured' : 'Key Not Set'}</span>
+          </div>
+          <div class="muted" style="font-size:0.8rem">Model: <code>${escapeHtml(p.model)}</code> · ${escapeHtml(p.latencyTier)}</div>
+          <p style="font-size:0.84rem">${escapeHtml(p.specialty)}</p>
+          <div class="muted" style="font-size:0.75rem">${escapeHtml(p.privacyMode)}</div>
+          <button type="button" class="btn-outline btn-sm" data-select-provider="${escapeHtml(p.id)}" style="margin-top:auto">
+            ${selected ? '✓ Active Manual Provider' : 'Use in Manual Mode'}
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    const rows = Object.entries(catalog.routingPolicy || {}).map(([task, order]) => `
+      <tr>
+        <td><strong>${escapeHtml(task)}</strong></td>
+        <td>${order.map((id, i) => `${i === 0 ? '<strong>' : ''}${escapeHtml(id)}${i === 0 ? '</strong>' : ''}`).join(' → ')}</td>
+      </tr>
+    `).join('');
+
+    document.getElementById('routing-matrix-table').innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Educational Task</th><th>Automatic Fallback Priority Order</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+  }
+
+  // Event Binding
+  function bindEvents() {
+    // Sidebar navigation & view jumps
+    document.addEventListener('click', (e) => {
+      const navBtn = e.target.closest('[data-view]');
+      if (navBtn) {
+        navigateTo(navBtn.dataset.view);
+        return;
+      }
+      const jumpBtn = e.target.closest('[data-view-jump]');
+      if (jumpBtn) {
+        navigateTo(jumpBtn.dataset.viewJump);
+        return;
+      }
+
+      const selectProv = e.target.closest('[data-select-provider]');
+      if (selectProv) {
+        setAiMode('manual', selectProv.dataset.selectProvider);
+        document.getElementById('provider-popover').classList.add('hidden');
+        return;
+      }
+
+      const toggleTask = e.target.closest('[data-toggle-task]');
+      if (toggleTask) {
+        const t = state.tasks.find((x) => x.id === toggleTask.dataset.toggleTask);
+        if (t) {
+          t.done = !t.done;
+          saveState();
+          if (activeView === 'dashboard') renderDashboard();
+          if (activeView === 'planner') renderPlanner();
+        }
+        return;
+      }
+
+      const delTask = e.target.closest('[data-delete-task]');
+      if (delTask) {
+        state.tasks = state.tasks.filter((x) => x.id !== delTask.dataset.deleteTask);
+        saveState();
+        renderPlanner();
+        return;
+      }
+
+      const followBtn = e.target.closest('[data-tutor-followup]');
+      if (followBtn) {
+        sendTutorMessage(followBtn.dataset.tutorFollowup);
+        return;
+      }
+
+      const saveTutorNoteBtn = e.target.closest('[data-save-tutor-note]');
+      if (saveTutorNoteBtn) {
+        const msg = state.tutor.messages.find((m) => m.id === saveTutorNoteBtn.dataset.saveTutorNote);
+        if (msg) {
+          const newNote = {
+            id: `note_${Date.now()}`,
+            title: `Tutor Note: ${state.tutor.subject}`,
+            subject: state.tutor.subject,
+            format: 'outline',
+            cues: [],
+            sections: [{ heading: 'AI Tutor Synthesis', points: msg.text.split('\n').filter(Boolean).slice(0, 6) }],
+            summary: `Captured from Athena AI Tutor (${state.tutor.subject}).`,
+            markdown: msg.text
+          };
+          state.notes.unshift(newNote);
+          state.activeNoteId = newNote.id;
+          saveState();
+          toast('Saved Tutor response to Notes Studio!');
+        }
+        return;
+      }
+
+      const rerunSearch = e.target.closest('[data-rerun-search]');
+      if (rerunSearch) {
+        runAiSearch(rerunSearch.dataset.rerunSearch);
+        return;
+      }
+
+      const selectNote = e.target.closest('[data-select-note]');
+      if (selectNote) {
+        state.activeNoteId = selectNote.dataset.selectNote;
+        saveState();
+        renderNotes();
+        return;
+      }
+
+      const selectPdf = e.target.closest('[data-select-pdf]');
+      if (selectPdf) {
+        state.activePdfId = selectPdf.dataset.selectPdf;
+        state.activePdfPage = 1;
+        pdfQaHistory = [];
+        saveState();
+        renderPdf();
+        return;
+      }
+
+      const startQuiz = e.target.closest('[data-start-quiz]');
+      if (startQuiz) {
+        const qz = state.quizzes.find((q) => q.id === startQuiz.dataset.startQuiz);
+        if (qz) {
+          activeQuizSession = createQuizSession(qz);
+          renderQuiz();
+        }
+        return;
+      }
+
+      const quizOpt = e.target.closest('[data-quiz-option]');
+      if (quizOpt && activeQuizSession && !activeQuizSession.submittedCurrent) {
+        activeQuizSession.answers[activeQuizSession.currentIndex] = Number(quizOpt.dataset.quizOption);
+        renderQuiz();
+        return;
+      }
+
+      const selectDeck = e.target.closest('[data-select-deck]');
+      if (selectDeck) {
+        state.activeDeckId = selectDeck.dataset.selectDeck;
+        flashcardState = { index: 0, flipped: false };
+        saveState();
+        renderFlashcards();
+        return;
+      }
+
+      const rateCard = e.target.closest('[data-rate-card]');
+      if (rateCard) {
+        const deck = state.decks.find((d) => d.id === state.activeDeckId);
+        const card = deck?.cards[flashcardState.index];
+        if (card) {
+          const r = rateCard.dataset.rateCard;
+          if (r === 'again') { card.mastered = false; card.intervalDays = 1; }
+          if (r === 'hard') { card.mastered = false; card.intervalDays = 1; }
+          if (r === 'good') { card.mastered = true; card.intervalDays = 3; }
+          if (r === 'easy') { card.mastered = true; card.intervalDays = 7; }
+          flashcardState.index = (flashcardState.index + 1) % deck.cards.length;
+          flashcardState.flipped = false;
+          saveState();
+          renderFlashcards();
+        }
+      }
+    });
+
+    // Mobile drawer
+    document.getElementById('open-sidebar-btn').addEventListener('click', () => {
+      document.getElementById('sidebar').classList.add('open');
+      document.getElementById('sidebar-backdrop').classList.add('open');
+    });
+    document.getElementById('close-sidebar-btn').addEventListener('click', closeMobileSidebar);
+    document.getElementById('sidebar-backdrop').addEventListener('click', closeMobileSidebar);
+
+    // Topbar global search
+    document.getElementById('global-search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = document.getElementById('global-search-input').value.trim();
+      if (!q) return;
+      navigateTo('search');
+      runAiSearch(q);
+    });
+
+    // Provider Popover
+    const popBtn = document.getElementById('provider-pill-btn');
+    const popEl = document.getElementById('provider-popover');
+    popBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const opening = popEl.classList.contains('hidden');
+      popEl.classList.toggle('hidden');
+      popBtn.setAttribute('aria-expanded', String(opening));
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.provider-dropdown-wrap')) popEl.classList.add('hidden');
+    });
+
+    document.querySelectorAll('#popover-mode-switch button, #providers-mode-switch button').forEach((btn) => {
+      btn.addEventListener('click', () => setAiMode(btn.dataset.mode));
+    });
+
+    // Reset demo data
+    document.getElementById('reset-demo-btn').addEventListener('click', () => {
+      state = window.AthenaDemoData.createInitialState();
+      activeQuizSession = null;
+      pdfQaHistory = [];
+      saveState();
+      navigateTo('dashboard');
+      updateProviderPill();
+      toast('Demo workspace restored to clean defaults.');
+    });
+
+    // AI Tutor events
+    document.getElementById('tutor-subject').addEventListener('change', (e) => {
+      state.tutor.subject = e.target.value;
+      saveState();
+    });
+    document.querySelectorAll('#tutor-style-switch button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.tutor.style = btn.dataset.style;
+        saveState();
+        renderTutor();
+      });
+    });
+    document.querySelectorAll('#tutor-starters button').forEach((btn) => {
+      btn.addEventListener('click', () => sendTutorMessage(btn.dataset.prompt));
+    });
+    document.getElementById('tutor-clear-btn').addEventListener('click', () => {
+      state.tutor.messages = [window.AthenaDemoData.createInitialState().tutor.messages[0]];
+      saveState();
+      renderTutor();
+    });
+    document.getElementById('tutor-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('tutor-input');
+      const val = inp.value;
+      inp.value = '';
+      sendTutorMessage(val);
+    });
+
+    // AI Search events
+    document.getElementById('search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      runAiSearch();
+    });
+    document.querySelectorAll('#search-filters button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.search.filter = btn.dataset.filter;
+        saveState();
+        renderSearch();
+      });
+    });
+    document.getElementById('search-results-container').addEventListener('click', async (e) => {
+      if (e.target.id === 'search-save-note-btn' && state.search.result) {
+        const d = state.search.result.data;
+        const n = {
+          id: `note_${Date.now()}`,
+          title: state.search.lastQuery,
+          subject: 'General Studies',
+          format: 'outline',
+          cues: [],
+          sections: [{ heading: 'Concept Synthesis', points: [d.summary, ...(d.keyConcepts || [])] }],
+          summary: d.summary,
+          markdown: `# ${state.search.lastQuery}\n${d.summary}\n\n${d.explanation}`
+        };
+        state.notes.unshift(n);
+        state.activeNoteId = n.id;
+        saveState();
+        toast('Saved Search Synthesis to Notes!');
+      }
+      if (e.target.id === 'search-make-quiz-btn') {
+        const topic = state.search.lastQuery;
+        navigateTo('quiz');
+        await generateNewQuiz({ topic, subject: 'General Studies', difficulty: 'intermediate', count: 5, questionType: 'mixed' });
+      }
+    });
+
+    // Notes Generator events
+    document.getElementById('notes-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const topic = document.getElementById('notes-topic').value.trim();
+      const subject = document.getElementById('notes-subject').value;
+      const format = document.getElementById('notes-format').value;
+      const depth = document.getElementById('notes-depth').value;
+      const sourceText = document.getElementById('notes-source-text').value.trim();
+      if (!topic) return;
+
+      const btn = e.target.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      btn.textContent = 'Synthesizing...';
+
+      const res = await window.AthenaApi.generate({
+        task: 'notes',
+        mode: state.aiConfig.mode,
+        provider: state.aiConfig.manualProvider,
+        payload: { topic, subject, format, depth, sourceText }
+      });
+
+      btn.disabled = false;
+      btn.textContent = 'Generate Notes';
+
+      const created = { id: `note_${Date.now()}`, ...res.data, format };
+      state.notes.unshift(created);
+      state.activeNoteId = created.id;
+      logActivity(`Generated ${format} notes: ${topic}`);
+      saveState();
+      renderNotes();
+      toast(`Notes generated via ${res.meta.providerName}`);
+    });
+
+    document.getElementById('notes-viewer-panel').addEventListener('click', async (e) => {
+      const note = state.notes.find((n) => n.id === state.activeNoteId);
+      if (!note) return;
+
+      if (e.target.id === 'export-note-md') {
+        const blob = new Blob([note.markdown || `# ${note.title}\n\n${note.summary}`], { type: 'text/markdown' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${note.title.replace(/[^a-z0-9]+/gi, '_')}.md`;
+        a.click();
+        URL.revokeObjectURL(url);
+        toast('Exported Markdown file!');
+      }
+
+      if (e.target.id === 'note-to-quiz-btn') {
+        navigateTo('quiz');
+        await generateNewQuiz({
+          topic: note.title,
+          subject: note.subject,
+          difficulty: 'intermediate',
+          count: 5,
+          questionType: 'mixed',
+          sourceText: note.markdown || note.summary
+        });
+      }
+
+      if (e.target.id === 'note-to-deck-btn') {
+        const res = await window.AthenaApi.generate({
+          task: 'flashcards',
+          mode: state.aiConfig.mode,
+          provider: state.aiConfig.manualProvider,
+          payload: { topic: note.title, subject: note.subject, sourceText: note.markdown || note.summary }
+        });
+        const newDeck = {
+          id: `deck_${Date.now()}`,
+          title: res.data.deckTitle || note.title,
+          subject: note.subject,
+          cards: (res.data.cards || []).map((c, idx) => ({ id: `fc_${Date.now()}_${idx}`, ...c, mastered: false, intervalDays: 1 }))
+        };
+        state.decks.unshift(newDeck);
+        state.activeDeckId = newDeck.id;
+        saveState();
+        navigateTo('flashcards');
+        toast('Created Flashcard Deck from Notes!');
+      }
+    });
+
+    // PDF Study events
+    document.getElementById('pdf-upload-input').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      toast(`Parsing ${file.name}...`);
+      const parsed = await window.AthenaPdfEngine.parseFile(file);
+      state.pdfs.unshift(parsed);
+      state.activePdfId = parsed.id;
+      state.activePdfPage = 1;
+      pdfQaHistory = [];
+      logActivity(`Uploaded study document: ${parsed.title}`);
+      saveState();
+      renderPdf();
+      toast(`Loaded ${parsed.pages.length} page(s) from ${parsed.title}`);
+      e.target.value = '';
+    });
+
+    document.getElementById('pdf-prev-page').addEventListener('click', () => {
+      if (state.activePdfPage > 1) { state.activePdfPage -= 1; renderPdf(); }
+    });
+    document.getElementById('pdf-next-page').addEventListener('click', () => {
+      const doc = state.pdfs.find((p) => p.id === state.activePdfId);
+      if (doc && state.activePdfPage < doc.pages.length) { state.activePdfPage += 1; renderPdf(); }
+    });
+    document.getElementById('pdf-keyword-search').addEventListener('input', renderPdf);
+
+    document.querySelectorAll('#pdf-copilot-tabs button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activePdfTab = btn.dataset.pdftab;
+        renderPdf();
+        if (activePdfTab !== 'qa') runPdfCopilot(activePdfTab, '');
+      });
+    });
+    document.getElementById('pdf-qa-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('pdf-qa-input');
+      const q = inp.value.trim();
+      if (!q) return;
+      inp.value = '';
+      activePdfTab = 'qa';
+      runPdfCopilot('qa', q);
+    });
+
+    // Quiz Generator events
+    document.getElementById('quiz-generate-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await generateNewQuiz({
+        topic: document.getElementById('quiz-topic').value.trim(),
+        subject: document.getElementById('quiz-subject').value,
+        difficulty: document.getElementById('quiz-difficulty').value,
+        count: Number(document.getElementById('quiz-count').value),
+        questionType: document.getElementById('quiz-type').value
+      });
+    });
+
+    document.getElementById('quiz-arena').addEventListener('click', (e) => {
+      if (!activeQuizSession) return;
+      if (e.target.id === 'quiz-check-btn') {
+        activeQuizSession.submittedCurrent = true;
+        renderQuiz();
+      }
+      if (e.target.id === 'quiz-next-btn') {
+        if (activeQuizSession.currentIndex + 1 < activeQuizSession.quiz.questions.length) {
+          activeQuizSession.currentIndex += 1;
+          activeQuizSession.submittedCurrent = false;
+        } else {
+          activeQuizSession.finished = true;
+          const qz = activeQuizSession.quiz;
+          const correct = qz.questions.reduce((acc, q, i) => acc + (activeQuizSession.answers[i] === q.correctIndex ? 1 : 0), 0);
+          const pct = Math.round((correct / qz.questions.length) * 100);
+          state.progress.quizHistory.unshift({ title: qz.title, subject: qz.subject, scorePct: pct, date: 'Just now' });
+          const curMastery = state.progress.subjectMastery[qz.subject] ?? 75;
+          state.progress.subjectMastery[qz.subject] = Math.round(curMastery * 0.65 + pct * 0.35);
+          logActivity(`Scored ${pct}% on ${qz.title}`);
+          saveState();
+        }
+        renderQuiz();
+      }
+      if (e.target.id === 'retry-quiz-btn') {
+        activeQuizSession = createQuizSession(activeQuizSession.quiz);
+        renderQuiz();
+      }
+    });
+
+    // Flashcards events
+    document.getElementById('toggle-deck-gen-btn').addEventListener('click', () => {
+      document.getElementById('deck-generate-form').classList.toggle('hidden');
+    });
+    document.getElementById('deck-generate-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const topic = document.getElementById('deck-gen-topic').value.trim();
+      const subject = document.getElementById('deck-gen-subject').value;
+      if (!topic) return;
+      const res = await window.AthenaApi.generate({
+        task: 'flashcards',
+        mode: state.aiConfig.mode,
+        provider: state.aiConfig.manualProvider,
+        payload: { topic, subject }
+      });
+      const newDeck = {
+        id: `deck_${Date.now()}`,
+        title: res.data.deckTitle || topic,
+        subject,
+        cards: (res.data.cards || []).map((c, idx) => ({ id: `fc_${Date.now()}_${idx}`, ...c, mastered: false, intervalDays: 1 }))
+      };
+      state.decks.unshift(newDeck);
+      state.activeDeckId = newDeck.id;
+      flashcardState = { index: 0, flipped: false };
+      document.getElementById('deck-generate-form').classList.add('hidden');
+      e.target.reset();
+      saveState();
+      renderFlashcards();
+      toast(`Built deck "${newDeck.title}"`);
+    });
+
+    document.getElementById('add-card-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const front = document.getElementById('new-card-front').value.trim();
+      const back = document.getElementById('new-card-back').value.trim();
+      const deck = state.decks.find((d) => d.id === state.activeDeckId);
+      if (!deck || !front || !back) return;
+      deck.cards.push({ id: `fc_${Date.now()}`, front, back, tag: 'Custom', mastered: false, intervalDays: 1 });
+      e.target.reset();
+      saveState();
+      renderFlashcards();
+      toast('Card added to deck');
+    });
+
+    document.getElementById('flashcards-arena').addEventListener('click', (e) => {
+      if (e.target.closest('#active-flashcard-3d') || e.target.id === 'fc-flip-btn') {
+        flashcardState.flipped = !flashcardState.flipped;
+        document.getElementById('active-flashcard-3d')?.classList.toggle('flipped', flashcardState.flipped);
+      }
+      if (e.target.id === 'fc-shuffle-btn') {
+        const deck = state.decks.find((d) => d.id === state.activeDeckId);
+        if (deck) {
+          deck.cards.sort(() => Math.random() - 0.5);
+          flashcardState = { index: 0, flipped: false };
+          saveState();
+          renderFlashcards();
+        }
+      }
+    });
+
+    // Planner & Focus Timer events
+    document.getElementById('topbar-timer-pill').addEventListener('click', () => navigateTo('planner'));
+
+    document.querySelectorAll('#pomodoro-mode-switch button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#pomodoro-mode-switch button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        clearInterval(timerState.intervalId);
+        timerState.running = false;
+        const mins = Number(btn.dataset.mins);
+        timerState.isFocus = mins >= 25;
+        timerState.durationSec = mins * 60;
+        timerState.remainingSec = mins * 60;
+        syncTimerDisplays();
+      });
+    });
+
+    document.getElementById('timer-start-btn').addEventListener('click', () => {
+      if (timerState.running) {
+        clearInterval(timerState.intervalId);
+        timerState.running = false;
+        syncTimerDisplays();
+      } else {
+        timerState.running = true;
+        syncTimerDisplays();
+        timerState.intervalId = setInterval(() => {
+          timerState.remainingSec -= 1;
+          if (timerState.remainingSec <= 0) {
+            clearInterval(timerState.intervalId);
+            timerState.running = false;
+            timerState.remainingSec = timerState.durationSec;
+            if (timerState.isFocus) logStudyMinutes(25);
+            else toast('Break finished! Ready for your next focus block.');
+          }
+          syncTimerDisplays();
+        }, 1000);
+      }
+    });
+
+    document.getElementById('timer-reset-btn').addEventListener('click', () => {
+      clearInterval(timerState.intervalId);
+      timerState.running = false;
+      timerState.remainingSec = timerState.durationSec;
+      syncTimerDisplays();
+    });
+
+    document.getElementById('timer-log-btn').addEventListener('click', () => logStudyMinutes(25));
+
+    document.querySelectorAll('#planner-filters button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        plannerFilter = btn.dataset.pfilter;
+        renderPlanner();
+      });
+    });
+
+    document.getElementById('add-task-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const title = document.getElementById('new-task-title').value.trim();
+      if (!title) return;
+      state.tasks.unshift({
+        id: `tk_${Date.now()}`,
+        title,
+        subject: document.getElementById('new-task-subject').value,
+        dueLabel: 'Today',
+        priority: document.getElementById('new-task-priority').value,
+        durationMin: 30,
+        bucket: 'today',
+        done: false
+      });
+      e.target.reset();
+      saveState();
+      renderPlanner();
+    });
+
+    document.getElementById('ai-plan-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const goal = document.getElementById('plan-goal').value.trim();
+      const subject = document.getElementById('plan-subject').value;
+      const days = Number(document.getElementById('plan-days').value);
+      const hoursPerDay = Number(document.getElementById('plan-hours').value);
+      if (!goal) return;
+
+      const res = await window.AthenaApi.generate({
+        task: 'study_plan',
+        mode: state.aiConfig.mode,
+        provider: state.aiConfig.manualProvider,
+        payload: { goal, subject, days, hoursPerDay }
+      });
+
+      const generatedTasks = (res.data.tasks || []).map((t, i) => ({
+        id: `tk_ai_${Date.now()}_${i}`,
+        title: t.title,
+        subject: t.subject || subject,
+        dueLabel: t.dueLabel || 'Today',
+        priority: t.priority || 'medium',
+        durationMin: t.durationMin || 45,
+        bucket: t.bucket || 'today',
+        done: false
+      }));
+
+      state.tasks = [...generatedTasks, ...state.tasks];
+      logActivity(`AI Study Plan built for ${goal}`);
+      saveState();
+      renderPlanner();
+      toast(`Added ${generatedTasks.length} scheduled study blocks!`);
+    });
+
+    // Progress insights refresh
+    document.getElementById('refresh-insights-btn').addEventListener('click', loadProgressInsights);
+  }
+
+  async function init() {
+    bindEvents();
+    const { catalog: loadedCatalog } = await window.AthenaApi.fetchProviders();
+    catalog = loadedCatalog;
+    updateProviderPill();
+    syncTimerDisplays();
+    renderDashboard();
+  }
+
+  init();
+})();
+```
+
+---
+
+### How to Run Locally
+
+1. **Create the folder & install dependencies:**
+   ```bash
+   mkdir athena-ai && cd athena-ai
+   # Copy the files above into their respective paths
+   npm install
+   ```
+
+2. **Optional — Connect Live Cloud or Local AI Providers:**
+   Copy `.env.example` to `.env` and add any server-side keys you want active:
+   ```bash
+   cp .env.example .env
+   ```
+   * Leave keys blank to run immediately with the built-in **Athena Demo Engine**.
+   * Add `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_BASE_URL` to enable live model routing—Athena AI automatically detects configured providers on startup without exposing keys to the browser.
+
+3. **Start Athena AI:**
+   ```bash
+   npm start
+   ```
+   Open **`http://localhost:3000`** in your browser. Every sidebar link, top-bar tool, PDF upload, quiz flow, 3D flashcard flip, Pomodoro timer, and AI provider toggle is immediately interactive.
